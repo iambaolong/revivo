@@ -1,290 +1,355 @@
 # Re:vivo
 
-针对 vivo 系统「划卡即强停、顺手清通知」行为的 LSPosed 模块。
+[![Release](https://img.shields.io/github/v/release/iambaolong/revivo)](https://github.com/iambaolong/revivo/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-只做一件事：**在划掉已勾选应用的任务卡时，不滥用 `force-stop`，把通知保住。**
-未勾选的应用完全不介入，走原厂逻辑。
+一款 LSPosed 模块：**在 vivo（OriginOS）上划掉任务卡时，不再对勾选的应用滥用 `force-stop`，把通知保住。**
 
-- 许可：[MIT](LICENSE)
-- 环境：Android 8.0+（minSdk 26），targetSdk 37
-- 依赖：LSPosed 2.x（libxposed modern API）+ Root（KernelSU / Magisk / APatch）
+未勾选的应用完全不干涉，走系统原有逻辑。QQ、微信由系统底层白名单接管，模块侧锁定、不可勾选。
 
-## 背景
+- 适用：vivo PD2419 / Android 17（targetSdk 37）实测通过，其他走 `forceStopPackage` 的 ROM 理论上通用
+- 依赖：LSPosed 2.x（libxposed modern API）+ Root（KernelSU / Magisk / Apatch）
+- 只读勾选名单，不联网、不上报、不改系统文件
 
-国产 ROM 的最近任务清理通常最终落到 `ActivityManagerService.forceStopPackage()`，它会把进程连同通知一起清掉，并把应用标记为 stopped，导致下次推送唤不醒、通知永久消失。
+---
 
-原生 Android 的「划卡」并不强停应用：只是移除任务、回收后台进程，通知和未读状态都保留。本模块就是把这一步还原回来——把「有通知 / 有前台服务」的应用从强制停止路径里摘出来，交给更温和的处理。
+## 目录
+
+- [它解决什么问题](#它解决什么问题)
+- [生效范围](#生效范围)
+- [处理策略](#处理策略)
+- [实现方法](#实现方法)
+- [代码结构](#代码结构)
+- [构建](#构建)
+- [安装与使用](#安装与使用)
+- [调试方法](#调试方法)
+- [已知边界与限制](#已知边界与限制)
+- [给 AI / 贡献者的阅读指南](#给-ai--贡献者的阅读指南)
+- [许可证](#许可证)
+
+---
+
+## 它解决什么问题
+
+原生 Android 划掉任务卡，只是把任务从「最近任务」里移除，进程继续按系统内存策略活着，通知也不会消失。
+
+国产 ROM 的「清理」通常是直接调用 `ActivityManagerService.forceStopPackage(pkg, userId, reason)`：
+
+- 进程被强停；
+- 该应用的所有通知被连带取消；
+- 应用被标记为 stopped，直到用户再次手动打开（广播、闹钟、JobScheduler 全部失效）。
+
+结果就是：划一张卡，音乐断了、VPN 断了、刚收到的消息通知也没了。本模块把「划卡」和「强停」拆开，对勾选的应用改用更温和的处理。
 
 ## 生效范围
 
-- 只对在 App 里勾选的应用生效，**未勾选的完全不干涉**。
-- 只在 vivo **电池管理 → 该应用未开启「允许后台运行」** 时才有意义。已允许后台运行的应用本来就不走 `forceStopPackage`，模块不会介入（日志里也不会有记录）。
-- vivo 自己的「后台运行」白名单应用（如部分预装应用）同理，划卡不经过该调用，模块不参与。
-- QQ、微信由系统底层白名单接管，模块侧也做了锁定：界面不可勾选、列表中沉底、hook 直接放行。
+- **只对在 App 里勾选的应用生效**，未勾选 = 完全不介入。
+- 只在 vivo **电池管理里该应用未开启「允许后台运行」**时才有意义：已允许后台运行的应用本来就不经过 `forceStopPackage`，模块也看不到调用。
+- QQ（`com.tencent.mobileqq`）、微信（`com.tencent.mm`）由系统底层白名单接管，模块侧三重锁定：hook 直接放行、界面不可勾选、列表沉底。
+- 只拦截**划卡/一键清理**路径（判定见下文 `isCleanPath`）。安装、卸载、清数据、备份等合法强停一律放行。
 
-## 处理策略（仅对勾选的应用）
+## 处理策略
 
-划卡触发 `forceStopPackage` 时依次判断：
+对勾选的应用，命中划卡清理路径时依次判断：
 
-| 场景 | 处理 | 结果 |
+| 条件 | 处理 | 结果 |
 | --- | --- | --- |
-| 有前台服务（通知带 `FLAG_FOREGROUND_SERVICE`） | **KEEP**：整次强停跳过 | 进程与通知都保住（音乐、VPN、通话、导航） |
-| 有活跃通知 | **KILL_BG**：只调 `killBackgroundProcesses` | 后台进程回收，通知保留，点击可重新拉起 |
-| 没有通知 | **PASS**：放行原厂 `force-stop` | 与原生行为一致，零额外开销 |
-| 通知状态读不到 | 保守走 **KILL_BG** | 宁可多重启一次，也不丢通知 |
+| 有前台服务通知（`FLAG_FOREGROUND_SERVICE`） | **KEEP**：直接跳过强停 | 进程与通知都保留（音乐 / VPN / 通话 / 下载） |
+| 有活跃通知 | **KILL_BG**：改调 `killBackgroundProcesses` | 进程回收，通知保留，点击通知可重新拉起 |
+| 无通知 | **PASS**：放行原厂 `force-stop` | 与原厂行为完全一致，零额外开销 |
+| 通知列表读取失败（判据不可信） | **KILL_BG**（保守） | 宁可多重启一次，也不丢通知 |
 
-注意 KILL_BG 与 `am kill` 语义相同：不写 stopped 标记、不清通知、不取消闹钟，进程只是被回收。
+> `killBackgroundProcesses` 等价于 `adb shell am kill`：不写 stopped 标记、不清通知，后台服务会被系统标记为「可重启」，下次收到推送/闹钟还能自己回来。
 
-以下情况一律放行（不拦截）：
+## 实现方法
 
-- 未勾选的应用
-- QQ / 微信（`LOCKED_PACKAGES`）
-- 调用来源是 root / shell（`uid == 0 || uid == 2000`，例如 `adb shell am force-stop`）
-- 调用栈来自 `com.android.server.pm`（安装/卸载/清数据）、`backup`、`storage`
-- 不是划卡/一键清理路径（`reason` 不含 `clean`，且栈里没有 vivo RMS 的调用点）
+### 1. 总体架构
 
-## 实现原理
-
-### 1. 注入方式
-
-模块采用 libxposed modern API，入口为 `com.keepnotif.hook.MainHook`（`META-INF/xposed/java_init.list`）。
-
-`scope.list` 声明的作用域是 **`system`**（不是 `android`）。LSPosed 会在 `system_server` 进程启动时回调 `onSystemServerStarting`，模块在这里拿到 `ClassLoader` 并安装 hook。另保留 `onPackageLoaded(android)` 作为兜底，防止个别框架实现不回调前者。
-
-### 2. 拦截点
-
-hook 目标是 `com.android.server.am.ActivityManagerService` 的所有 `forceStopPackage` 重载（`hookAll` 遍历 `getDeclaredMethods()`，逐一 `hook(m).intercept(...)`）。
-
-- `chain.proceed()` → 放行，执行原方法
-- `return null` → 拦截，原方法不执行
-
-### 3. 判定链
-
-每次 `forceStopPackage` 调用按下面顺序短路：
+两个进程、一条文件通道：
 
 ```
-diag 开关打开？        → 只记录调用栈，放行
-包名为空？              → 放行
-未勾选？                → 放行
-QQ / 微信？             → 记录 SKIP，放行
-不是划卡清理路径？      → 放行
-root / shell / 系统路径？ → 放行
-读通知状态：
-  fgs > 0               → KEEP，拦截
-  total == 0 且可信     → PASS，放行
-  其余（有通知 / 不可信）→ KILL_BG，拦截
+┌─────────────────────────────┐        su 写入         ┌──────────────────────────────────┐
+│  Re:vivo App（普通 uid）      │ ───────────────────▶ │ /data/misc/keepnotif/enabled.txt │
+│  勾选界面 / 搜索 / 保存        │                       │  一行一个包名，system:system 644  │
+└─────────────────────────────┘                       └───────────────┬──────────────────┘
+                                                                       │ 按 mtime+size 懒加载
+┌─────────────────────────────┐        LSPosed 注入                    ▼
+│  system_server               │ ◀── scope = system ── ┌──────────────────────────────┐
+│  ActivityManagerService      │                       │ MainHook（模块代码）           │
+│  NotificationManagerService  │ ◀── hook / 反射读取 ── │ 判定 → KEEP / KILL_BG / PASS  │
+└─────────────────────────────┘                       └──────────────────────────────┘
 ```
 
-`isCleanPath` 的判据：`reason` 里含 `cleaner` / `clean`（vivo RMS 划卡时传入 `single-cleaner` / `all-cleaner`），或调用栈中出现 `forceStopPackageByRms` / `RMAms`。这样设置里的手动强停、安装卸载等合法调用不会被误拦。
+选文件而不是 SharedPreferences / ContentProvider 的原因：`system_server` 读不到普通 App 的私有目录，普通 App 也写不进 system 进程可读的位置；`/data/misc/keepnotif` 两边都能访问，且 hook 侧可以通过 `lastModified()` 判断变更，改完立即生效，不需要重启。
 
-### 4. 通知状态怎么读
+### 2. 模块声明（libxposed modern API）
 
-不数「通知入队次数」，而是直接读 NotificationManagerService 里的实时队列：
+模块信息放在 APK 内的 `META-INF/xposed/`：
 
-1. 通过 `enqueueNotificationInternal` 的 hook 顺手保存 NMS 实例引用（`nmsRef`）。
-2. 反射遍历该实例上的所有 `Collection` 字段（active 列表、enqueued 记录等）。
-3. 从每条记录里取出 `StatusBarNotification`，按 `getPackageName()` 统计条数，并用 `Notification.flags & FLAG_FOREGROUND_SERVICE` 统计前台服务通知。
-4. 列表可能正被系统线程修改，遇到并发异常最多重试 3 次。
-5. 仍失败则记为 `known=false`，退化为 KILL_BG，并在日志里写 `src=unknown` 和 `scan-failed=异常类型`。
+| 文件 | 内容 | 说明 |
+| --- | --- | --- |
+| `java_init.list` | `com.keepnotif.hook.MainHook` | 入口类，继承 `XposedModule` |
+| `module.prop` | `minApiVersion=101`、`targetApiVersion=101`、`staticScope=true` | modern API 版本号 |
+| `scope.list` | `system` | **必须是 `system`**，写 `android` 注入不进 system_server |
 
-这样做的原因：vivoPush 一类推送可能由系统服务代发，入队次数与真实状态对不上（旧版曾因此把学习通的推送通知误判为 0 条，直接放行导致通知被清）。按「当前挂着几条」统计与谁发的无关。
+入口类实现的回调：
 
-同时 `enqueueNotificationInternal` / `cancelNotificationInternal` / `cancelNotification` / `cancelAllNotifications` 还有一层旁路计数（`notifCount` / `fgsCount`），只在实时列表读不到时作为兜底。
+- `onSystemServerStarting`：system_server 启动时注入，主入口；
+- `onPackageLoaded`：兜底，只处理包名 `android` 的情况；
+- 两者都调用 `installHooks()`，内部用 `AtomicBoolean` 保证只装一次。
 
-### 5. 温和结束进程
+### 3. 核心 Hook：`AMS.forceStopPackage`
 
-`killBackground(pkg, userId)` 通过反射调用 `ActivityManager.getService().killBackgroundProcesses(pkg, userId)`，即 `am kill` 的同一条路径。调用失败时不做任何事（进程存活，属于安全失败），并写日志。
+用反射按方法名遍历 `com.android.server.am.ActivityManagerService` 的所有同名重载并全部 hook（不同 Android 版本重载数量不同）。
 
-### 6. 配置下发
+参数解析（宽松处理，兼容不同签名）：
+
+- 包名：参数列表里第一个 `String`；
+- `userId`：`args[1]` 的 int；
+- `reason`：`args[3]` 的 String（vivo RMS 会传 `single-cleaner` / `all-cleaner`）。
+
+返回值语义：`chain.proceed()` = 继续执行原方法；`return null` = 吞掉这次强停。
+
+判定顺序（对应 `MainHook.java` 里 `forceStopPackage` 的 hook 体）：
 
 ```
-App（普通 uid）
-  └─ su 执行：mkdir -p /data/misc/keepnotif
-             printf '%s\n' <包名>... > enabled.txt
-             chmod 644; chown system:system
-system_server（模块）
-  └─ 每次划卡前检查 enabled.txt 的 lastModified*1000 + length
-     变化了才重读，结果缓存在 volatile Set<String> 中
+1. diag 开关存在？            → 记录参数 + 调用栈，放行（只观察不拦截）
+2. 包名为空？                 → 放行
+3. 不在勾选名单？             → 放行（这就是「未勾选完全不干涉」）
+4. 在 LOCKED（QQ/微信）？     → 记录 SKIP，放行
+5. 不是划卡清理路径？         → 放行（安装/卸载/设置里手动强停等）
+6. 调用方是 root/shell 或
+   pm/backup/storage？        → 放行（adb am force-stop、系统维护）
+7. 读通知实时状态：
+   ├─ fgs > 0                 → KEEP，return null
+   ├─ known 且 total == 0     → PASS，chain.proceed()
+   └─ 有通知 / 读取失败        → KILL_BG，killBackgroundProcesses 后 return null
 ```
 
-因此勾选后在界面上等 600ms 自动保存，下一次划卡即生效，无需重启。文件格式为一行一个包名，`#` 开头为注释，空行忽略，`LOCKED_PACKAGES` 中的包会被过滤。
+关键判定细节：
 
-### 7. 探针（排障用）
+- **`isCleanPath`**：`reason` 包含 `clean` 或 `cleaner`，或调用栈里出现 `forceStopPackageByRms` / `RMAms`。vivo 的划卡清理走 RMS，这是区分「用户划卡」与「系统合法强停」的依据。
+- **`allowedCaller`**：调用 uid 为 0（root）或 2000（shell），或栈里出现 `com.android.server.pm` / `backup` / `storage`，说明不是划卡，放行。
+- **勾选名单懒加载**：`enabledApps()` 用 `lastModified() * 1000 + length()` 做指纹，文件一变就重读；文件不存在 = 空集，等于不干预任何应用。
 
-模块还会 hook `ActivityManagerService` / `ActivityTaskManagerService` 上名字含 `remove` / `kill` / `cleanUp` / `forceStop` 的方法，只记录不拦截，用于确认具体 ROM 的调用点；diag 模式下会打印完整调用栈。
+### 4. 通知状态读取（为什么不用计数）
 
-## 安装
+早期版本统计 `enqueueNotificationInternal` 的调用次数，遇到 vivoPush 代发会算错（入队次数 ≠ 当前通知数），导致误判 PASS 而丢通知。
 
-1. 安装 APK（[Releases](https://github.com/iambaolong/revivo/releases) 下载）。
-2. 在 LSPosed 中启用 **Re:vivo**，作用域只勾 **系统**（`system`，不是 `android`）。
-3. 重启设备，让 hook 注入 `system_server`。
-4. 打开 App，在 KernelSU / Magisk 中允许其使用 root。
-5. 勾选需要保护的应用（勾选后 600ms 自动保存，提示「已保存」）。
+现在的主判据是**直接读 NMS 的实时队列**：
 
-升级模块后 LSPosed 一般会提示需要重启，重启后新逻辑才生效。
+- hook `enqueueNotificationInternal` 时顺手缓存 `NotificationManagerService` 实例（`nmsRef`）；
+- 反射遍历该实例所有 `Collection` 类型字段（不同版本字段名不同，因此按类型找而不是按名字）；
+- 对集合里的每个通知记录，再按字段类型找 `StatusBarNotification`，读出 `getPackageName()` 与通知 flags；
+- 按包名统计 `total` 与 `fgs`；
+- 集合可能正被系统线程修改，抛异常时最多重试 3 次（间隔 2ms）；
+- 仍失败 → `known=false`，走保守 KILL_BG。
 
-## 配置文件
+`enqueue / cancel / cancelAll` 的计数仅作为兜底：只有实时扫描失败时才用它们的结果。
 
-| 路径 | 说明 |
-| --- | --- |
-| `/data/misc/keepnotif/enabled.txt` | 勾选的应用，一行一个包名；文件不存在 = 不干预任何应用 |
-| `/data/misc/keepnotif/events.log` | 决策日志（KEEP / KILL_BG / PASS / SKIP 等），追加写入 |
-| `/data/misc/keepnotif/diag` | 调试开关：文件存在时**只记录不拦截**；调试完务必删除 |
+### 5. 杀后台而不是强停
 
-文件权限为 `system:system 644`，由 App 通过 `su` 写入。
+`killBackground(String pkg, int userId)` 用反射拿 `ActivityManager.getService()`，调用 `killBackgroundProcesses(String, int)`。
 
-## 调试方法
+它和 `force-stop` 的区别：
 
-### 1. 确认模块是否注入成功
+| | `force-stop` | `killBackgroundProcesses` |
+| --- | --- | --- |
+| 杀进程 | ✅ | ✅（仅后台进程） |
+| 取消通知 | ✅ | ❌ |
+| 写 stopped 标记 | ✅ | ❌ |
+| 广播/闹钟/Job 失效 | ✅ | ❌ |
+
+所以选它：进程能回收、内存能释放，但通知和调度能力不受影响。
+
+### 6. 配置写入（App 侧）
+
+`ConfigStore` 通过 `su -c` 写文件：
 
 ```sh
-adb logcat -s KeepNotif
+mkdir -p /data/misc/keepnotif
+printf '%s\n' pkg1 pkg2 > /data/misc/keepnotif/enabled.txt
+chmod 644 /data/misc/keepnotif/enabled.txt
+chown system:system /data/misc/keepnotif/enabled.txt
 ```
 
-或直接看事件日志的开头，应能看到生命周期记录：
+包名只含 `[a-zA-Z0-9._]`，不会被 shell 解释；用 `printf` 而不是 `echo` 是为了保证每行都有换行。写入完成后 hook 侧下一次判定即生效。
 
-```sh
-su -c 'head -n 20 /data/misc/keepnotif/events.log'
+### 7. 界面侧要点
+
+- 应用列表：`queryIntentActivities(ACTION_MAIN + CATEGORY_LAUNCHER)`，排除自己；
+- 排序：不可干预的（QQ/微信）沉底 → 已勾选优先 → 中文 `Collator` 按名称排序；
+- 保存：勾选后 600ms 防抖；`dirty` 标记保证「没改动就不写文件、不弹提示」；`onPause` 静默落盘；
+- 提示：用系统 Toast（`已保存` / `保存失败：请授予 root`）；
+- 沉浸式：targetSdk 37 强制 edge-to-edge，`WindowInsets` 顶部给根布局、底部给列表内边距，让内容能滚到透明导航栏下面；
+- 系统栏图标明暗跟随深浅色：主题里声明 + 运行时 `WindowInsetsControllerCompat` 再明确一次（部分 ROM 不认主题声明）。
+
+## 代码结构
+
 ```
-
+KeepNotif/
+├── app/src/main/java/com/keepnotif/
+│   ├── hook/MainHook.java        # system_server 侧全部逻辑（hook、判定、通知扫描、日志）
+│   └── ui/
+│       ├── MainActivity.java     # 列表、搜索、勾选、防抖保存、沉浸式、系统栏
+│       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关与行点击
+│       ├── AppEntry.java         # 列表项数据模型
+│       └── ConfigStore.java      # su 读写 enabled.txt
+├── app/src/main/resources/META-INF/xposed/
+│   ├── java_init.list            # 模块入口类
+│   ├── module.prop               # API 版本 / staticScope
+│   └── scope.list                # system
+├── app/src/main/res/             # Material 3 主题、布局、图标
+├── app/build.gradle              # AGP 9.5.3、compileSdk/targetSdk 37、minSdk 26
+├── gradle/wrapper/               # Gradle 9.9.2（腾讯云镜像）
+└── README.md
 ```
-onModuleLoaded
-onSystemServerStarting
-notif tracker: enqueue=4 cancel=6
-diag ready: forceStopPackage=3 forceStopPackageLocked=1
-config loaded: 1 app(s) selected
-```
-
-如果完全没有 `onSystemServerStarting`：检查 LSPosed 里作用域是否勾了「系统」、模块是否启用、是否重启过。
-
-### 2. 查看实时决策日志
-
-```sh
-su -c 'tail -n 100 /data/misc/keepnotif/events.log'
-```
-
-常见记录：
-
-| 日志 | 含义 |
-| --- | --- |
-| `KEEP fgs pkg=... fgs=1` | 有前台服务，已跳过强停 |
-| `KILL_BG pkg=... notif=2 src=live lists=3 recs=12 sbn=12` | 有 2 条通知，只杀后台进程 |
-| `KILL_BG ... src=unknown scan-failed=ConcurrentModificationException` | 通知列表读失败，保守处理 |
-| `PASS pkg=... notif=0` | 无通知，走原厂 |
-| `SKIP locked pkg=...` | QQ / 微信，模块不介入 |
-| `config loaded: N app(s) selected` | 勾选列表已刷新 |
-| 完全没有记录 | 应用不在 vivo 的 force-stop 路径上，或未勾选 |
-
-按包名过滤：
-
-```sh
-su -c 'grep "pkg=com.example.app" /data/misc/keepnotif/events.log | tail -n 30'
-```
-
-### 3. diag 模式：只观察不拦截
-
-需要确认某个应用划卡时到底走了哪条路径时：
-
-```sh
-# 开启
-su -c 'touch /data/misc/keepnotif/diag'
-
-# 复现：划掉目标应用的任务卡
-
-# 查看详细调用栈
-su -c 'grep DIAG /data/misc/keepnotif/events.log | tail -n 80'
-
-# 关闭（必须执行，否则模块一直不拦截）
-su -c 'rm /data/misc/keepnotif/diag'
-```
-
-diag 文件存在期间，模块对所有应用只记录不拦截，切勿长期保留。
-
-### 4. 确认通知归属包名
-
-怀疑某条通知不是应用自己发的（例如 vivoPush 代发），可以查它的归属：
-
-```sh
-adb shell dumpsys notification --noredact | grep -E "VPush|pkg=" | head -n 40
-```
-
-只要记录里的 `pkg=` 是应用自己的包名，模块就能统计到。若某条通知的 `pkg=` 是推送服务本身，模块无法从应用侧干预。
-
-### 5. 检查勾选列表
-
-```sh
-su -c 'cat /data/misc/keepnotif/enabled.txt'
-su -c 'ls -l /data/misc/keepnotif/'
-```
-
-### 6. 崩溃与异常
-
-```sh
-adb logcat -b crash -d
-adb logcat -s KeepNotif AndroidRuntime
-```
-
-## 常见问题
-
-**Q：划卡后日志没有任何记录？**
-A：三种可能——应用没勾选；应用在 vivo「允许后台运行」或系统白名单里，根本不走 `forceStopPackage`；作用域没勾「系统」/ 没重启导致 hook 没装上。先确认日志里有 `onSystemServerStarting`。
-
-**Q：日志里是 `PASS`，但通知还是被清了？**
-A：说明模块认为当时没有通知（`notif=0`）。检查是否存在 diag 遗留、通知是否属于别的包（如推送服务），必要时用 `dumpsys notification` 核对。
-
-**Q：勾选后没立刻生效？**
-A：配置由界面通过 root 写入，600ms 防抖保存；保存失败会提示 root 未授权。确认 KernelSU / Magisk 里已允许本应用使用 root。
-
-**Q：划卡后应用还是被杀？**
-A：KILL_BG 本来就会回收后台进程，只是保留通知和数据；这是预期行为，不是强停。
-
-**Q：QQ / 微信为什么勾不上？**
-A：系统底层白名单接管了它们，划卡不经过 `forceStopPackage`，模块即便介入也没有意义，因此锁定。
 
 ## 构建
 
-需要 JDK 17。
+需要 **JDK 17**（AGP 9.x 要求）。
 
 ```bash
 ./gradlew assembleDebug
 ```
 
-- AGP 9.5.3 / Gradle 9.9.2（wrapper 已指向腾讯云镜像）
-- compileSdk / targetSdk 37，minSdk 26
-- 产物：`app/build/outputs/apk/debug/app-debug.apk`
+产物：`app/build/outputs/apk/debug/app-debug.apk`
 
-安装到设备（root）：
+安装到已 root 的设备：
 
 ```bash
 adb push app/build/outputs/apk/debug/app-debug.apk /data/local/tmp/keepnotif.apk
 adb shell "su -c 'pm install -r -t /data/local/tmp/keepnotif.apk'"
 ```
 
-## 目录结构
+> 仓库内 `local.properties` 不提交，首次导入 Android Studio 会自动生成（指向本机 SDK）。
 
+## 安装与使用
+
+1. 安装 APK。
+2. 打开 LSPosed，启用 **Re:vivo**，作用域只勾 **系统**（`system`，不要勾 `android`）。
+3. 重启设备，让模块注入 `system_server`。
+4. 打开 App，按提示在 KernelSU / Magisk 里允许 root（用于写配置）。
+5. 勾选需要保护的应用，看到「已保存」即生效。
+
+**验证是否生效**：划掉一张卡，然后看日志（见下节），出现 `KEEP` / `KILL_BG` 即说明模块接管了。
+
+## 调试方法
+
+### 1. 事件日志（最常用）
+
+所有判定结果都写在 `/data/misc/keepnotif/events.log`，一行一条，带毫秒时间戳：
+
+```bash
+su -c 'tail -n 50 /data/misc/keepnotif/events.log'
+su -c 'cat /data/misc/keepnotif/events.log'      # 看全部
+su -c ': > /data/misc/keepnotif/events.log'      # 清空（文件不会自动轮转）
 ```
-app/src/main/java/com/keepnotif/
-├── hook/MainHook.java      # system_server 侧：拦截 forceStopPackage、读通知状态、决策
-└── ui/                     # 配置界面（Material 3）
-    ├── MainActivity.java   # 列表、搜索、勾选、防抖保存
-    ├── AppAdapter.java     # 应用列表适配器（DiffUtil）
-    ├── AppEntry.java
-    └── ConfigStore.java    # 通过 su 读写 enabled.txt
-app/src/main/resources/META-INF/xposed/
-├── java_init.list          # 模块入口类
-├── module.prop             # 模块元信息与 API 版本
-└── scope.list              # 作用域：system
+
+常见记录与含义：
+
+| 日志 | 含义 |
+| --- | --- |
+| `hooks installed via onSystemServerStarting, forceStopPackage overloads=2` | 模块注入成功，并 hook 到 2 个重载 |
+| `diag ready: forceStopPackage=2 forceStopPackageLocked=1` | 探针装好了 |
+| `config loaded: 3 app(s) selected` | 勾选名单已重新加载 |
+| `KEEP fgs pkg=... fgs=1 ...` | 有前台服务，跳过强停 |
+| `KILL_BG pkg=... notif=2 src=live ...` | 有通知，只杀后台进程，通知保留 |
+| `PASS pkg=... notif=0 ...` | 无通知，走原厂强停 |
+| `src=unknown` | 实时列表扫描失败，保守走了 KILL_BG |
+| `SKIP locked pkg=...` | QQ / 微信，模块不介入 |
+| `pass forceStopPackage pkg=... (system path ...)` | 系统合法强停（安装/卸载/备份等），放行 |
+
+### 2. diag 调试开关（抓调用栈）
+
+```bash
+su -c 'touch /data/misc/keepnotif/diag'   # 开启：只记录不拦截
+# 复现问题……
+su -c 'rm /data/misc/keepnotif/diag'      # 用完必须删！
 ```
 
-## 卸载 / 回滚
+开启后模块会记录每次 `forceStopPackage` / `forceStopPackageLocked` / `killApplication` / `killBackgroundProcesses` 的参数、调用 uid 和完整 Java 调用栈，用来确认：
 
-1. 在 LSPosed 中停用模块并重启，系统即恢复原厂行为。
-2. 彻底清理配置与日志：`su -c 'rm -rf /data/misc/keepnotif'`。
+- 划卡到底走了哪个方法；
+- 是不是 `forceStopPackage`（如果压根没有记录，说明该应用在 vivo 自己的白名单里，没经过这里）；
+- `reason` 和栈长什么样，是否被 `isCleanPath` 命中。
 
-## 版本历史
+> 注意：diag 存在期间**拦截是关闭的**，行为等同原厂。调试完务必删除，否则会以为模块失效。
 
-- **v0.4.0** —— 首个公开版本：勾选制、Material 3 界面、KEEP / KILL_BG / PASS 三档策略、QQ 微信锁定、实时通知队列判读。
+### 3. logcat
 
-## 许可
+```bash
+adb logcat -s KeepNotif
+```
+
+模块的 `record()` 会同时写 logcat 和 events.log；启动阶段的 `trace:` 用来确认框架确实调起了模块（`onModuleLoaded` → `onSystemServerStarting`）。
+
+### 4. 核对通知归属
+
+验证 vivoPush 通知到底挂在哪个包名下：
+
+```bash
+adb shell dumpsys notification --noredact | grep -iE "VPush|pkg="
+```
+
+`StatusBarNotification` 的 `pkg=` 就是模块统计用的包名。实测 vivoPush 的通知（channel 形如 `VPushChannel_1`）归属仍是应用本身，所以按包名统计是准确的。
+
+### 5. 核对配置
+
+```bash
+su -c 'cat /data/misc/keepnotif/enabled.txt'
+su -c 'ls -l /data/misc/keepnotif/'
+```
+
+文件属主应为 `system system`，权限 `644`。
+
+### 6. 典型问题排查
+
+| 现象 | 可能原因 |
+| --- | --- |
+| events.log 里没有任何 `forceStopPackage` 记录 | 该应用在 vivo「允许后台运行」白名单内 / 走的不是 force-stop 路径；或模块没注入（看有没有 `hooks installed`） |
+| 日志出现 `PASS notif=0` 但明明有通知 | 通知实际归属别的包（如系统代发）、或通知已被划掉；用 `dumpsys notification` 核对 |
+| 改了勾选但行为没变 | `enabled.txt` 没写成（su 未授权）；看 App 是否弹「保存失败」 |
+| 一直是 `src=unknown` | NMS 字段结构变化，实时扫描失败；退化为保守 KILL_BG（不会丢通知，但会多杀进程） |
+| 装完模块没反应 | 作用域勾错（应为「系统」）、未重启、或 LSPosed 版本不支持 API 101 |
+
+## 已知边界与限制
+
+- **vivo 底层白名单**：QQ、微信等应用划卡不经过 `forceStopPackage`，模块无法也不应干预。
+- **推送代发**：若某 ROM 把通知归属记到推送服务自己名下，按包名统计会漏判；当前逻辑有「扫描失败即保守拦截」兜底，但这种情况本身无法从应用侧识别。
+- **一键清理**：若厂商清理全部任务时走的是另一条路径（非 `forceStopPackage`），需要按 `diag` 抓到的栈另行适配。
+- **其他 ROM**：判定里的 `reason` / 栈关键字是针对 vivo RMS 写的；换 ROM 需要先用 diag 抓一份真实调用再改 `isCleanPath`。
+- **Root 依赖**：配置写入依赖 `su`；没有 root 时只能读、不能改。
+- **不支持多用户/工作资料**：`enabled.txt` 是全局名单，`userId` 只用于调用 `killBackgroundProcesses`。
+
+## 给 AI / 贡献者的阅读指南
+
+如果你要把这个仓库交给 AI 继续改，建议按下面顺序喂：
+
+1. `app/src/main/java/com/keepnotif/hook/MainHook.java` —— 全部核心逻辑都在这里，先读类注释，再读 `installHooks()` 里的 hook 体；
+2. `app/src/main/java/com/keepnotif/ui/ConfigStore.java` —— 配置通道；
+3. `app/src/main/java/com/keepnotif/ui/MainActivity.java` —— 列表、保存、沉浸式；
+4. `app/src/main/resources/META-INF/xposed/*` —— 模块声明，改错这里模块直接不工作。
+
+修改时请注意：
+
+- **不要改 scope**：必须是 `system`；写 `android` 注入不到 `ActivityManagerService`。
+- **不要换回旧 API**：这是 libxposed modern API（`io.github.libxposed:api`，`XposedModule` / `chain.proceed()`），不是 `de.robv.android.xposed`。
+- **返回值语义**：`return null` = 跳过原方法（强停被吞），`chain.proceed()` = 继续原逻辑；写错方向会导致全局禁止强停或完全不生效。
+- **判定顺序不要随意调换**：`diag` → 勾选名单 → LOCKED → clean 路径 → 调用方白名单 → 通知状态；顺序变了会误伤系统安装/卸载流程。
+- **UI 类在 `com.keepnotif.ui` 子包**，用 `R` 资源必须 `import com.keepnotif.R;`。
+- **`MainActivity.onCreate` 里 insets 监听要放在所有 `findViewById` 之后**，否则 lambda 立即执行会 NPE（历史闪退原因）。
+- **新增 hook 点时优先用「方法名 + 参数类型宽松解析」**：不同 Android 版本/厂商签名不一致，硬编码参数下标容易崩。
+- **改完先看 events.log**：`hooks installed ... overloads=N` 是模块是否工作的第一判据。
+
+编译验证：
+
+```bash
+./gradlew assembleDebug
+```
+
+## 许可证
 
 [MIT](LICENSE) © 2026 iambaolong
+
+本项目仅供学习与个人使用。使用前请自行评估风险；因修改系统行为导致的任何问题由使用者承担。
