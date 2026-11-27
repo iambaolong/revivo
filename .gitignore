@@ -1,0 +1,17 @@
+# Gradle
+.gradle/
+build/
+app/build/
+
+# 本机 SDK 路径，不能提交
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# 构建辅助产物
+captures/
+.externalNativeBuild/
+.cxx/
