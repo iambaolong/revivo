@@ -242,8 +242,14 @@ adb shell "su -c 'pm install -r -t /data/local/tmp/keepnotif.apk'"
 
 ```bash
 su -c 'tail -n 50 /data/misc/keepnotif/events.log'
-su -c 'cat /data/misc/keepnotif/events.log'      # 看全部
-su -c ': > /data/misc/keepnotif/events.log'      # 清空（文件不会自动轮转）
+su -c 'cat /data/misc/keepnotif/events.log'      # 看当前日志
+su -c ': > /data/misc/keepnotif/events.log'      # 手动清空
+```
+
+日志超过 256 KB 会自动轮转：`events.log` → `events.log.1`（旧文件被覆盖），长期使用磁盘占用稳定在 512 KB 以内。查历史时两个文件都看：
+
+```bash
+su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 ```
 
 常见记录与含义：
@@ -274,7 +280,7 @@ su -c 'rm /data/misc/keepnotif/diag'      # 用完必须删！
 - 是不是 `forceStopPackage`（如果压根没有记录，说明该应用在 vivo 自己的白名单里，没经过这里）；
 - `reason` 和栈长什么样，是否被 `isCleanPath` 命中。
 
-> 注意：diag 存在期间**拦截是关闭的**，行为等同原厂。调试完务必删除，否则会以为模块失效。
+> 注意：diag 存在期间**拦截是关闭的**，行为等同原厂。调试完务必删除，否则会以为模块失效。diag 下每条记录都带完整调用栈，日志增长明显更快，虽然有 256 KB 轮转兜底，仍建议短时间观察、用完即删。
 
 ### 3. logcat
 

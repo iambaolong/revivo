@@ -49,6 +49,9 @@ public final class MainHook extends XposedModule {
     private static final String DIAG_FILE = CFG_DIR + "/diag";
     /** 用户勾选的应用，一行一个包名；文件不存在 = 一个都不管。 */
     private static final String ENABLED_FILE = CFG_DIR + "/enabled.txt";
+    /** 事件日志上限：超过后轮转为 events.log.1，避免长期使用无限增长。 */
+    private static final long MAX_LOG_BYTES = 256 * 1024;
+    private static final Object LOG_LOCK = new Object();
 
     /** 系统已有底层白名单的应用：hook 不介入，勾选界面里也锁死。 */
     private static final Set<String> LOCKED_PACKAGES = new HashSet<>();
@@ -437,14 +440,27 @@ public final class MainHook extends XposedModule {
     }
 
     private static void appendEvent(String msg) {
-        try {
-            File dir = new File(CFG_DIR);
-            if (!dir.exists()) dir.mkdirs();
-            try (FileOutputStream fos = new FileOutputStream(new File(dir, "events.log"), true)) {
-                fos.write((System.currentTimeMillis() + " " + msg + "\n")
-                        .getBytes(StandardCharsets.UTF_8));
+        synchronized (LOG_LOCK) {
+            try {
+                File dir = new File(CFG_DIR);
+                if (!dir.exists()) dir.mkdirs();
+                File log = new File(dir, "events.log");
+                // 超过上限就轮转：events.log → events.log.1（旧文件被覆盖），
+                // 磁盘占用稳定在 2 个文件以内
+                if (log.length() > MAX_LOG_BYTES) {
+                    File old = new File(dir, "events.log.1");
+                    if (old.exists() && !old.delete()) {
+                        // 删不掉就放弃轮转，继续追加，宁可大也不丢日志
+                    } else if (!log.renameTo(old)) {
+                        // 同上
+                    }
+                }
+                try (FileOutputStream fos = new FileOutputStream(log, true)) {
+                    fos.write((System.currentTimeMillis() + " " + msg + "\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
     }
 
