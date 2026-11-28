@@ -7,7 +7,7 @@
 
 未勾选的应用完全不干涉，走系统原有逻辑。QQ、微信由系统底层白名单接管，模块侧锁定、不可勾选。
 
-- 适用：vivo PD2419 / Android 17（targetSdk 37）实测通过，其他走 `forceStopPackage` 的 ROM 理论上通用
+- 适用：vivo PD2419 / Android 17（OriginOS 7）实测通过，其他走 `forceStopPackage` 的 ROM 理论上通用
 - 依赖：LSPosed 2.x（libxposed modern API）+ Root（KernelSU / Magisk / Apatch）
 - 只读勾选名单，不联网、不上报、不改系统文件
 
