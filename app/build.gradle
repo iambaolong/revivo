@@ -2,6 +2,14 @@ plugins {
     id 'com.android.application'
 }
 
+// release 签名信息放在仓库外的 keystore.properties（已 gitignore），
+// 没有该文件时 release 构建产出未签名包，不影响 debug 构建
+def keystorePropsFile = rootProject.file("keystore.properties")
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
 android {
     namespace 'com.keepnotif'
     compileSdk 37
@@ -10,13 +18,30 @@ android {
         applicationId "com.keepnotif"
         minSdk 26
         targetSdk 37
-        versionCode 5
-        versionName "0.4.1"
+        versionCode 6
+        versionName "0.4.2"
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                // 路径相对本模块目录解析，例如 ../keystore/revivo.jks
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
     }
 
     buildTypes {
         release {
+            // hook 大量使用反射读取 system_server 内部字段，混淆会直接破坏功能
             minifyEnabled false
+            shrinkResources false
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

@@ -209,20 +209,50 @@ KeepNotif/
 
 需要 **JDK 17**（AGP 9.x 要求）。
 
+Debug 构建（可调试，debug 签名）：
+
 ```bash
 ./gradlew assembleDebug
+# 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
-产物：`app/build/outputs/apk/debug/app-debug.apk`
+Release 构建（不可调试，Release 里分发的是这个版本）：
+
+```bash
+./gradlew assembleRelease
+# 产物：app/build/outputs/apk/release/app-release.apk
+```
+
+release 签名密钥不入库。构建签名包需要在仓库根目录准备 `keystore.properties`：
+
+```properties
+storeFile=../keystore/revivo.jks
+storePassword=你的口令
+keyAlias=revivo
+keyPassword=你的口令
+```
+
+密钥可自行生成：
+
+```bash
+keytool -genkeypair -v -keystore keystore/revivo.jks -alias revivo \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -dname "CN=Re:vivo, OU=Module, O=你的名字, C=CN"
+```
+
+没有 `keystore.properties` 时 release 构建仍可成功，产出未签名包。`keystore.properties`、`keystore/`、`*.jks` 都已在 [.gitignore](.gitignore) 中。
+
+> 请务必自行备份 `revivo.jks`：Android 只允许同签名的包覆盖安装，密钥丢失后升级需要先卸载重装（勾选名单会丢，重新勾一次即可）。
 
 安装到已 root 的设备：
 
 ```bash
-adb push app/build/outputs/apk/debug/app-debug.apk /data/local/tmp/keepnotif.apk
-adb shell "su -c 'pm install -r -t /data/local/tmp/keepnotif.apk'"
+adb push app/build/outputs/apk/release/app-release.apk /data/local/tmp/revivo.apk
+adb shell "su -c 'pm install -r -t /data/local/tmp/revivo.apk'"
 ```
 
-> 仓库内 `local.properties` 不提交，首次导入 Android Studio 会自动生成（指向本机 SDK）。
+> `local.properties` 不提交，首次导入 Android Studio 会自动生成（指向本机 SDK）。
+> release 构建刻意关闭了 `minifyEnabled`：hook 大量反射读取 system_server 内部字段，混淆会直接破坏功能。
 
 ## 安装与使用
 
@@ -256,8 +286,8 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 
 | 日志 | 含义 |
 | --- | --- |
-| `hooks installed via onSystemServerStarting, forceStopPackage overloads=2` | 模块注入成功，并 hook 到 2 个重载 |
-| `diag ready: forceStopPackage=2 forceStopPackageLocked=1` | 探针装好了 |
+| `hooks installed: forceStopPackage=2 via onSystemServerStarting` | 模块注入成功，并 hook 到 2 个重载 |
+| `notif tracker: enqueue=1 cancel=3` | 通知跟踪 hook 装好了（enqueue 为 0 说明兜底计数不可用） |
 | `config loaded: 3 app(s) selected` | 勾选名单已重新加载 |
 | `KEEP fgs pkg=... fgs=1 ...` | 有前台服务，跳过强停 |
 | `KILL_BG pkg=... notif=2 src=live ...` | 有通知，只杀后台进程，通知保留 |
@@ -274,13 +304,13 @@ su -c 'touch /data/misc/keepnotif/diag'   # 开启：只记录不拦截
 su -c 'rm /data/misc/keepnotif/diag'      # 用完必须删！
 ```
 
-开启后模块会记录每次 `forceStopPackage` / `forceStopPackageLocked` / `killApplication` / `killBackgroundProcesses` 的参数、调用 uid 和完整 Java 调用栈，用来确认：
+开启后模块会记录每次 `forceStopPackage` 的完整签名、参数列表、调用 uid 和 Java 调用栈，用来确认：
 
 - 划卡到底走了哪个方法；
 - 是不是 `forceStopPackage`（如果压根没有记录，说明该应用在 vivo 自己的白名单里，没经过这里）；
 - `reason` 和栈长什么样，是否被 `isCleanPath` 命中。
 
-> 注意：diag 存在期间**拦截是关闭的**，行为等同原厂。调试完务必删除，否则会以为模块失效。diag 下每条记录都带完整调用栈，日志增长明显更快，虽然有 256 KB 轮转兜底，仍建议短时间观察、用完即删。
+> 注意：diag 存在期间**拦截是关闭的**，行为等同原厂。开关状态有 5 秒缓存，创建或删除文件后最多 5 秒生效。调试完务必删除，否则会以为模块失效。diag 下每条记录都带完整调用栈，日志增长明显更快，虽然有 256 KB 轮转兜底，仍建议短时间观察、用完即删。
 
 ### 3. logcat
 

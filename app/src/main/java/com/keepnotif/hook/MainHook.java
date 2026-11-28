@@ -2,6 +2,7 @@ package com.keepnotif.hook;
 
 import android.app.Notification;
 import android.os.Binder;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
@@ -27,12 +28,13 @@ import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
 
 /**
- * KeepNotif —— 划卡不滥用 force-stop（Modern Xposed API 版）
+ * Re:vivo —— 划卡不滥用 force-stop（Modern Xposed API 版）
  *
  * 作用域：system_server（module.prop / scope.list 中写作 system）。
  * 入口：META-INF/xposed/java_init.list；配置：META-INF/xposed/module.prop。
  *
- * 划卡（reason 含 cleaner）时的策略，全部自动判断，无需手工名单：
+ * 只处理 /data/misc/keepnotif/enabled.txt 里勾选的应用，其余一律放行原厂逻辑。
+ * 划卡（reason 含 cleaner）时的策略，全部自动判断：
  *   1. 该包有前台服务（通知带 FLAG_FOREGROUND_SERVICE）→ 跳过强停，进程保住；
  *      原生 Android 对这类进程同样豁免，等同于不打断音乐/VPN/通话。
  *   2. 该包有活跃通知 → 只杀后台进程（AMS killBackgroundProcesses），通知保留。
@@ -40,7 +42,8 @@ import io.github.libxposed.api.XposedModuleInterface;
  *      但若通知列表读取失败（判据不可信），保守走第 2 档，宁可多重启一次也不丢通知。
  *      判断依据与扫描统计会写进事件日志（src=live / src=unknown、lists/recs/sbn）。
  *
- * 调试开关：/data/misc/keepnotif/diag 文件存在 = 只记录不拦截（抓调用栈用）。
+ * 调试开关：/data/misc/keepnotif/diag 文件存在 = 只记录不拦截（抓调用栈用），
+ * 状态缓存 5 秒，创建或删除后最多 5 秒生效；用完务必删除。
  */
 public final class MainHook extends XposedModule {
 
@@ -192,54 +195,11 @@ public final class MainHook extends XposedModule {
             }
             record("notif tracker: enqueue=" + ne + " cancel=" + nc);
             if (ne == 0) {
-                // 跟踪不可用：退化为「全部跳过强停」，宁多保不误杀
-                record("WARN notif tracker unavailable, fallback = keep process");
+                // 兜底计数不可用：实时扫描失败时无法判定，统一走保守的 KILL_BG
+                record("WARN notif tracker unavailable, fallback = kill background only");
             }
 
-            // 旁路观察：只记录，永不拦截
-            hookAll(ams, "killApplication", chain -> {
-                if (diagOn()) {
-                    record("DIAG killApplication pkg=" + firstString(chain.getArgs())
-                            + " uid=" + Binder.getCallingUid() + "\n"
-                            + Log.getStackTraceString(new Throwable()));
-                }
-                return chain.proceed();
-            });
-            hookAll(ams, "killBackgroundProcesses", chain -> {
-                if (diagOn()) {
-                    record("DIAG killBackgroundProcesses pkg="
-                            + firstString(chain.getArgs()) + " uid=" + Binder.getCallingUid());
-                }
-                return chain.proceed();
-            });
-
-            // 旁路观察：locked 路径（vivo 若沿用内部 locked 实现会走这里），只记录
-            int nl = hookAll(ams, "forceStopPackageLocked", chain -> {
-                if (diagOn()) {
-                    record("DIAG forceStopPackageLocked pkg=" + firstString(chain.getArgs())
-                            + " args=" + describe(chain.getArgs())
-                            + " uid=" + Binder.getCallingUid() + "\n"
-                            + Log.getStackTraceString(new Throwable()));
-                }
-                return chain.proceed();
-            });
-            record("diag ready: forceStopPackage=" + n + " forceStopPackageLocked=" + nl);
-
-            // ── 探针：枚举厂商实际调用点 ──
-            Class<?> atms = tryLoad(cl, "com.android.server.wm.ActivityTaskManagerService");
-            probe(ams, "AMS");
-            probe(atms, "ATMS");
-
-            String[] amsNames = {"cleanUpRemovedTaskLocked", "killProcessesForRemovedTask",
-                    "cleanUpApplicationRecordLocked", "finishForceStopPackageLocked", "removeTask"};
-            String[] atmsNames = {"removeTask", "removeTaskInternal", "removeRecentTasksForUser"};
-            StringBuilder probes = new StringBuilder("probe hooks:");
-            for (String s : amsNames) probes.append(' ').append(s).append('=').append(hookDiag(ams, s));
-            for (String s : atmsNames) probes.append(' ').append(s).append('=').append(hookDiag(atms, s));
-            record(probes.toString());
-
-            log(Log.INFO, TAG, "hooks installed via " + source + ", forceStopPackage overloads=" + n);
-            trace("installed via " + source + " overloads=" + n);
+            record("hooks installed: forceStopPackage=" + n + " via " + source);
         } catch (Throwable t) {
             installed.set(false);
             log(Log.ERROR, TAG, "install failed via " + source, t);
@@ -466,12 +426,27 @@ public final class MainHook extends XposedModule {
 
     // ───────────────────────── 配置 ─────────────────────────
 
+    /** diag 状态缓存有效期：避免每次拦截都 stat 一次文件。 */
+    private static final long DIAG_TTL_MS = 5000;
+    private volatile long diagStamp = Long.MIN_VALUE;
+    private volatile boolean diagCached;
+
+    /**
+     * 调试开关：/data/misc/keepnotif/diag 存在 = 只记录不拦截。
+     * 结果缓存 5 秒，所以创建/删除该文件后最多 5 秒生效。
+     */
     private boolean diagOn() {
+        long now = SystemClock.uptimeMillis();
+        if (now - diagStamp < DIAG_TTL_MS) return diagCached;
+        boolean on;
         try {
-            return new File(DIAG_FILE).exists();
+            on = new File(DIAG_FILE).exists();
         } catch (Throwable t) {
-            return false;
+            on = false;
         }
+        diagCached = on;
+        diagStamp = now;
+        return on;
     }
 
     /**
@@ -540,38 +515,6 @@ public final class MainHook extends XposedModule {
             record("class not found: " + name);
             return null;
         }
-    }
-
-    /** 枚举类里与「移除/清理/杀死/强停」相关的方法，用于确认厂商实际调用点。 */
-    private void probe(Class<?> c, String tag) {
-        if (c == null) return;
-        StringBuilder sb = new StringBuilder("PROBE " + tag + ":");
-        try {
-            for (Method m : c.getDeclaredMethods()) {
-                String n = m.getName().toLowerCase();
-                if (n.contains("remove") || n.contains("cleanup") || n.contains("kill")
-                        || n.contains("forcestop") || n.contains("stopped") || n.contains("finish")) {
-                    sb.append(' ').append(m.getName()).append('/').append(m.getParameterCount());
-                }
-            }
-        } catch (Throwable t) {
-            sb.append(" <err ").append(t).append('>');
-        }
-        record(sb.toString());
-    }
-
-    /** 只记录不拦截的探针 hook。 */
-    private int hookDiag(Class<?> c, String name) {
-        if (c == null) return 0;
-        return hookAll(c, name, chain -> {
-            if (diagOn()) {
-                record("DIAG " + chain.getExecutable()
-                        + " args=" + describe(chain.getArgs())
-                        + " uid=" + Binder.getCallingUid() + "\n"
-                        + Log.getStackTraceString(new Throwable()));
-            }
-            return chain.proceed();
-        });
     }
 
     /**

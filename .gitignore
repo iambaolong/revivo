@@ -6,6 +6,12 @@ app/build/
 # 本机 SDK 路径，不能提交
 local.properties
 
+# release 签名密钥与口令，严禁提交
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
 # IDE
 .idea/
 *.iml
