@@ -159,7 +159,6 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
             if (!getPackageName().equals(p)) pkgs.add(p);
         }
 
-        Collator collator = Collator.getInstance(Locale.CHINA);
         List<AppEntry> list = new ArrayList<>();
         for (String pkg : pkgs) {
             try {
@@ -172,13 +171,21 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
                 // 应用被卸载或不可读，跳过
             }
         }
+        sortEntries(list);
+        return list;
+    }
+
+    /**
+     * 排序规则：不可干预的应用（QQ/微信）沉底 → 已勾选优先置顶 → 名称中文排序。
+     * 加载时和每次勾选变化后都调用，勾选的项立即浮到顶部。
+     */
+    private static void sortEntries(List<AppEntry> list) {
+        Collator collator = Collator.getInstance(Locale.CHINA);
         Collections.sort(list, (a, b) -> {
-            // 不可干预的应用统一沉到末尾
             if (a.locked != b.locked) return a.locked ? 1 : -1;
             if (a.selected != b.selected) return a.selected ? -1 : 1;
             return collator.compare(a.label, b.label);
         });
-        return list;
     }
 
     // ───────────────────────── 交互 ─────────────────────────
@@ -191,7 +198,6 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         } else {
             selected.remove(entry.pkg);
         }
-        // 只同步数据，不重新提交列表：开关动画不被打断，顺序到下次筛选时再排
         for (int i = 0; i < allEntries.size(); i++) {
             AppEntry e = allEntries.get(i);
             if (e.pkg.equals(entry.pkg)) {
@@ -199,6 +205,8 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
                 break;
             }
         }
+        sortEntries(allEntries);
+        applyFilter();
         updateSummary();
         dirty = true;
         scheduleSave();
