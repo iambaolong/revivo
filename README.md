@@ -5,6 +5,8 @@
 
 一款 LSPosed 模块：**在 vivo（OriginOS）上划掉任务卡时，不再对勾选的应用滥用 `force-stop`，把通知保住。**
 
+对用常驻前台服务通知恶意保活的国产应用，可以在列表里把它标记为「激进」：忽略前台服务通知，划卡时只杀后台进程，通知仍然保留。
+
 未勾选的应用完全不干涉，走系统原有逻辑。QQ、微信由系统底层白名单接管，模块侧锁定、不可勾选。
 
 - 适用：vivo PD2419 / Android 17（OriginOS 7）实测通过，其他走 `forceStopPackage` 的 ROM 理论上通用
@@ -44,6 +46,7 @@
 ## 生效范围
 
 - **只对在 App 里勾选的应用生效**，未勾选 = 完全不介入。
+- 勾选应用可以再标记「激进」：命中划卡清理时不认前台服务通知，改走 `KILL_BG`（杀后台进程、保留通知），用来对付用常驻前台服务通知恶意保活的应用。
 - 只在 vivo **电池管理里该应用未开启「允许后台运行」**时才有意义：已允许后台运行的应用本来就不经过 `forceStopPackage`，模块也看不到调用。
 - QQ（`com.tencent.mobileqq`）、微信（`com.tencent.mm`）由系统底层白名单接管，模块侧三重锁定：hook 直接放行、界面不可勾选、列表沉底。
 - 只拦截**划卡/一键清理**路径（判定见下文 `isCleanPath`）。安装、卸载、清数据、备份等合法强停一律放行。
@@ -54,7 +57,8 @@
 
 | 条件 | 处理 | 结果 |
 | --- | --- | --- |
-| 有前台服务通知（`FLAG_FOREGROUND_SERVICE`） | **KEEP**：直接跳过强停 | 进程与通知都保留（音乐 / VPN / 通话 / 下载） |
+| 有前台服务通知（`FLAG_FOREGROUND_SERVICE`），未标记激进 | **KEEP**：直接跳过强停 | 进程与通知都保留（音乐 / VPN / 通话 / 下载） |
+| 有前台服务通知，但标记了激进 | **KILL_BG**：改调 `killBackgroundProcesses` | 后台进程回收，通知保留；带前台服务优先级的进程可能存活 |
 | 有活跃通知 | **KILL_BG**：改调 `killBackgroundProcesses` | 进程回收，通知保留，点击通知可重新拉起 |
 | 无通知 | **PASS**：放行原厂 `force-stop` | 与原厂行为完全一致，零额外开销 |
 | 通知列表读取失败（判据不可信） | **KILL_BG**（保守） | 宁可多重启一次，也不丢通知 |
@@ -69,8 +73,9 @@
 
 ```
 ┌─────────────────────────────┐        su 写入         ┌──────────────────────────────────┐
-│  Re:vivo App（普通 uid）      │ ───────────────────▶ │ /data/misc/keepnotif/enabled.txt │
-│  勾选界面 / 搜索 / 保存        │                       │  一行一个包名，system:system 644  │
+│  Re:vivo App（普通 uid）      │ ───────────────────▶ │ /data/misc/keepnotif/            │
+│  勾选界面 / 搜索 / 保存        │                       │   enabled.txt / aggressive.txt   │
+│                             │                       │   system:system 644              │
 └─────────────────────────────┘                       └───────────────┬──────────────────┘
                                                                        │ 按 mtime+size 懒加载
 ┌─────────────────────────────┐        LSPosed 注入                    ▼
@@ -121,9 +126,9 @@
 6. 调用方是 root/shell 或
    pm/backup/storage？        → 放行（adb am force-stop、系统维护）
 7. 读通知实时状态：
-   ├─ fgs > 0                 → KEEP，return null
-   ├─ known 且 total == 0     → PASS，chain.proceed()
-   └─ 有通知 / 读取失败        → KILL_BG，killBackgroundProcesses 后 return null
+   ├─ fgs > 0 且未标记激进      → KEEP，return null
+   ├─ known 且 total == 0      → PASS，chain.proceed()
+   └─ 有通知 / 激进 / 读取失败  → KILL_BG，killBackgroundProcesses 后 return null
 ```
 
 关键判定细节：
@@ -131,6 +136,7 @@
 - **`isCleanPath`**：`reason` 包含 `clean` 或 `cleaner`，或调用栈里出现 `forceStopPackageByRms` / `RMAms`。vivo 的划卡清理走 RMS，这是区分「用户划卡」与「系统合法强停」的依据。
 - **`allowedCaller`**：调用 uid 为 0（root）或 2000（shell），或栈里出现 `com.android.server.pm` / `backup` / `storage`，说明不是划卡，放行。
 - **勾选名单懒加载**：`enabledApps()` 用 `lastModified() * 1000 + length()` 做指纹，文件一变就重读；文件不存在 = 空集，等于不干预任何应用。
+- **激进名单懒加载**：`aggressiveApps()` 读取 `aggressive.txt`，同样按指纹缓存。只对同时出现在 `enabled.txt` 里的包生效（界面保存时会自动取交集）。
 
 ### 4. 通知状态读取（为什么不用计数）
 
@@ -169,15 +175,17 @@
 ```sh
 mkdir -p /data/misc/keepnotif
 printf '%s\n' pkg1 pkg2 > /data/misc/keepnotif/enabled.txt
-chmod 644 /data/misc/keepnotif/enabled.txt
-chown system:system /data/misc/keepnotif/enabled.txt
+printf '%s\n' pkg1 > /data/misc/keepnotif/aggressive.txt
+chmod 644 /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/aggressive.txt
+chown system:system /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/aggressive.txt
 ```
 
-包名只含 `[a-zA-Z0-9._]`，不会被 shell 解释；用 `printf` 而不是 `echo` 是为了保证每行都有换行。写入完成后 hook 侧下一次判定即生效。
+两个文件在同一次 `su` 调用里写完，避免界面状态与 hook 读到的名单不一致。包名只含 `[a-zA-Z0-9._]`，不会被 shell 解释；用 `printf` 而不是 `echo` 是为了保证每行都有换行。写入完成后 hook 侧下一次判定即生效。
 
 ### 7. 界面侧要点
 
 - 应用列表：`queryIntentActivities(ACTION_MAIN + CATEGORY_LAUNCHER)`，排除自己；
+- 每个应用行右侧有一个「激进」筛选 Chip：只有已勾选的应用才能点，取消勾选会同时清掉激进标记；
 - 排序：不可干预的（QQ/微信）沉底 → 已勾选优先 → 中文 `Collator` 按名称排序；
 - 保存：勾选后 600ms 防抖；`dirty` 标记保证「没改动就不写文件、不弹提示」；`onPause` 静默落盘；
 - 提示：用系统 Toast（`已保存` / `保存失败：请授予 root`）；
@@ -192,9 +200,9 @@ KeepNotif/
 │   ├── hook/MainHook.java        # system_server 侧全部逻辑（hook、判定、通知扫描、日志）
 │   └── ui/
 │       ├── MainActivity.java     # 列表、搜索、勾选、防抖保存、沉浸式、系统栏
-│       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关与行点击
-│       ├── AppEntry.java         # 列表项数据模型
-│       └── ConfigStore.java      # su 读写 enabled.txt
+│       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关、激进 Chip 与行点击
+│       ├── AppEntry.java         # 列表项数据模型（勾选 + 激进）
+│       └── ConfigStore.java      # su 读写 enabled.txt / aggressive.txt
 ├── app/src/main/resources/META-INF/xposed/
 │   ├── java_init.list            # 模块入口类
 │   ├── module.prop               # API 版本 / staticScope
@@ -289,7 +297,9 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 | `hooks installed: forceStopPackage=2 via onSystemServerStarting` | 模块注入成功，并 hook 到 2 个重载 |
 | `notif tracker: enqueue=1 cancel=3` | 通知跟踪 hook 装好了（enqueue 为 0 说明兜底计数不可用） |
 | `config loaded: 3 app(s) selected` | 勾选名单已重新加载 |
-| `KEEP fgs pkg=... fgs=1 ...` | 有前台服务，跳过强停 |
+| `aggressive config loaded: 1 app(s)` | 激进名单已重新加载 |
+| `KEEP fgs pkg=... fgs=1 ...` | 有前台服务且未标记激进，跳过强停 |
+| `KILL_BG pkg=... notif=2 fgs=1 ... agg=1 ...` | 激进应用忽略前台服务，只杀后台进程，通知保留 |
 | `KILL_BG pkg=... notif=2 src=live ...` | 有通知，只杀后台进程，通知保留 |
 | `PASS pkg=... notif=0 ...` | 无通知，走原厂强停 |
 | `src=unknown` | 实时列表扫描失败，保守走了 KILL_BG |
@@ -351,12 +361,13 @@ su -c 'ls -l /data/misc/keepnotif/'
 
 ## 已知边界与限制
 
+- **激进模式的能力上限**：激进标记只是忽略前台服务通知、改走 `killBackgroundProcesses`；带前台服务优先级的进程可能不在该方法的击杀范围内，因此对真正的前台服务保活可能无效（日志会出现 `KILL_BG ... agg=1`，但进程仍在）。这是刻意选择：不做 `force-stop`，保证通知不丢。
 - **vivo 底层白名单**：QQ、微信等应用划卡不经过 `forceStopPackage`，模块无法也不应干预。
 - **推送代发**：若某 ROM 把通知归属记到推送服务自己名下，按包名统计会漏判；当前逻辑有「扫描失败即保守拦截」兜底，但这种情况本身无法从应用侧识别。
 - **一键清理**：若厂商清理全部任务时走的是另一条路径（非 `forceStopPackage`），需要按 `diag` 抓到的栈另行适配。
 - **其他 ROM**：判定里的 `reason` / 栈关键字是针对 vivo RMS 写的；换 ROM 需要先用 diag 抓一份真实调用再改 `isCleanPath`。
 - **Root 依赖**：配置写入依赖 `su`；没有 root 时只能读、不能改。
-- **不支持多用户/工作资料**：`enabled.txt` 是全局名单，`userId` 只用于调用 `killBackgroundProcesses`。
+- **不支持多用户/工作资料**：`enabled.txt` / `aggressive.txt` 是全局名单，`userId` 只用于调用 `killBackgroundProcesses`。
 
 ## 给 AI / 贡献者的阅读指南
 

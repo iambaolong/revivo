@@ -5,14 +5,14 @@ import android.content.Context;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
 
 /**
- * 配置存储：/data/misc/keepnotif/enabled.txt，一行一个包名。
+ * 配置存储：/data/misc/keepnotif 下两个文本文件，一行一个包名。
+ *   enabled.txt    —— 勾选的应用（划卡保护）
+ *   aggressive.txt —— 勾选应用里标记「激进」的子集（忽略前台服务通知）
  *
  * 该文件由 system_server 读取（hook 侧），普通 App 无权直接写，因此通过 su 写入。
  * KernelSU 里给 KeepNotif 授权一次后，后续保存不会再弹窗。
@@ -21,6 +21,7 @@ final class ConfigStore {
 
     static final String DIR = "/data/misc/keepnotif";
     static final String FILE = DIR + "/enabled.txt";
+    static final String AGGRESSIVE_FILE = DIR + "/aggressive.txt";
 
     private ConfigStore() {
     }
@@ -31,8 +32,16 @@ final class ConfigStore {
     }
 
     static Set<String> read(Context ctx) {
+        return readFile(ctx, FILE);
+    }
+
+    static Set<String> readAggressive(Context ctx) {
+        return readFile(ctx, AGGRESSIVE_FILE);
+    }
+
+    private static Set<String> readFile(Context ctx, String file) {
         Set<String> out = new LinkedHashSet<>();
-        Result r = su("cat " + FILE + " 2>/dev/null");
+        Result r = su("cat " + file + " 2>/dev/null");
         if (!r.ok()) return out;
         for (String line : r.out.split("\n")) {
             String p = line.trim();
@@ -41,21 +50,27 @@ final class ConfigStore {
         return out;
     }
 
-    static boolean write(Context ctx, Collection<String> packages) {
-        List<String> list = new ArrayList<>(packages);
+    static boolean write(Context ctx, Collection<String> packages, Collection<String> aggressive) {
         StringBuilder sb = new StringBuilder();
         sb.append("mkdir -p ").append(DIR).append("; ");
-        if (list.isEmpty()) {
-            sb.append(": > ").append(FILE);
+        appendWrite(sb, FILE, packages);
+        appendWrite(sb, AGGRESSIVE_FILE, aggressive);
+        sb.append("chmod 644 ").append(FILE).append(' ').append(AGGRESSIVE_FILE).append("; ");
+        sb.append("chown system:system ").append(FILE).append(' ').append(AGGRESSIVE_FILE)
+                .append(" 2>/dev/null");
+        return su(sb.toString()).ok();
+    }
+
+    private static void appendWrite(StringBuilder sb, String file, Collection<String> packages) {
+        if (packages.isEmpty()) {
+            sb.append(": > ").append(file);
         } else {
             // 包名只含 [a-zA-Z0-9._]，不会被 shell 解释
             sb.append("printf '%s\\n'");
-            for (String p : list) sb.append(' ').append(p);
-            sb.append(" > ").append(FILE);
+            for (String p : packages) sb.append(' ').append(p);
+            sb.append(" > ").append(file);
         }
-        sb.append("; chmod 644 ").append(FILE);
-        sb.append("; chown system:system ").append(FILE).append(" 2>/dev/null");
-        return su(sb.toString()).ok();
+        sb.append("; ");
     }
 
     // ───────────────────────── su ─────────────────────────

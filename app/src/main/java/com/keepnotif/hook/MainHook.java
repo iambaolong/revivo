@@ -37,6 +37,7 @@ import io.github.libxposed.api.XposedModuleInterface;
  * 划卡（reason 含 cleaner）时的策略，全部自动判断：
  *   1. 该包有前台服务（通知带 FLAG_FOREGROUND_SERVICE）→ 跳过强停，进程保住；
  *      原生 Android 对这类进程同样豁免，等同于不打断音乐/VPN/通话。
+ *      但若该包在 aggressive.txt 里被标记「激进」，则忽略前台服务通知，按第 2 档处理。
  *   2. 该包有活跃通知 → 只杀后台进程（AMS killBackgroundProcesses），通知保留。
  *   3. 以上都没有 → 放行，走厂商原有 force-stop，零额外开销。
  *      但若通知列表读取失败（判据不可信），保守走第 2 档，宁可多重启一次也不丢通知。
@@ -52,6 +53,8 @@ public final class MainHook extends XposedModule {
     private static final String DIAG_FILE = CFG_DIR + "/diag";
     /** 用户勾选的应用，一行一个包名；文件不存在 = 一个都不管。 */
     private static final String ENABLED_FILE = CFG_DIR + "/enabled.txt";
+    /** 勾选应用里被标记「激进」的包名：忽略前台服务通知，走 KILL_BG。 */
+    private static final String AGGRESSIVE_FILE = CFG_DIR + "/aggressive.txt";
     /** 事件日志上限：超过后轮转为 events.log.1，避免长期使用无限增长。 */
     private static final long MAX_LOG_BYTES = 256 * 1024;
     private static final Object LOG_LOCK = new Object();
@@ -76,6 +79,10 @@ public final class MainHook extends XposedModule {
     /** 用户勾选的应用集合（按 enabled.txt 的修改时间懒加载）。 */
     private volatile Set<String> enabled = Collections.emptySet();
     private long enabledStamp = Long.MIN_VALUE;
+
+    /** 勾选应用里被标记「激进」的集合（按 aggressive.txt 懒加载）。 */
+    private volatile Set<String> aggressive = Collections.emptySet();
+    private long aggressiveStamp = Long.MIN_VALUE;
 
     /** 通知服务实例，用于读取其实时通知列表（首选判据）。 */
     private volatile Object nmsRef;
@@ -142,8 +149,11 @@ public final class MainHook extends XposedModule {
                 }
 
                 NotifState st = notifState(pkg);
+                // 激进标记：不认前台服务通知，继续走 KILL_BG（杀后台进程、保留通知），
+                // 用来对付用常驻前台服务通知恶意保活的国产应用
+                boolean aggr = aggressiveApps().contains(pkg);
 
-                if (st.fgs > 0) {
+                if (st.fgs > 0 && !aggr) {
                     // 有前台服务：与原生的「移除任务不打断服务」一致，整个强停跳过
                     record("KEEP fgs pkg=" + pkg + " reason=" + reason
                             + " fgs=" + st.fgs + " " + st.diag + " uid=" + Binder.getCallingUid());
@@ -151,13 +161,16 @@ public final class MainHook extends XposedModule {
                 }
 
                 if (st.known && st.total == 0) {
-                    record("PASS pkg=" + pkg + " reason=" + reason + " " + st.diag);
+                    record("PASS pkg=" + pkg + " reason=" + reason
+                            + (aggr ? " agg=1" : "") + " " + st.diag);
                     return chain.proceed();
                 }
 
                 // 有通知，或状态读不到（保守选择「杀进程留通知」，宁可多重启也不丢通知）
                 record("KILL_BG pkg=" + pkg + " reason=" + reason + " notif=" + st.total
-                        + " src=" + (st.known ? "live" : "unknown") + " " + st.diag
+                        + " fgs=" + st.fgs
+                        + " src=" + (st.known ? "live" : "unknown")
+                        + (aggr ? " agg=1" : "") + " " + st.diag
                         + " uid=" + Binder.getCallingUid());
                 killBackground(pkg, userId);
                 return null;
@@ -480,6 +493,39 @@ public final class MainHook extends XposedModule {
         enabled = Collections.unmodifiableSet(set);
         record("config loaded: " + set.size() + " app(s) selected");
         return enabled;
+    }
+
+    /**
+     * 激进名单（缓存）：勾选应用里忽略前台服务通知的那部分，一行一个包名。
+     * 与 enabled.txt 同样按修改时间+长度懒加载，改完立即生效。
+     */
+    private Set<String> aggressiveApps() {
+        File f = new File(AGGRESSIVE_FILE);
+        long stamp;
+        try {
+            stamp = f.lastModified() * 1000 + f.length();
+        } catch (Throwable t) {
+            return aggressive;
+        }
+        if (stamp == aggressiveStamp) return aggressive;
+
+        HashSet<String> set = new HashSet<>();
+        if (f.exists()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    if (LOCKED_PACKAGES.contains(line)) continue;
+                    set.add(line);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        aggressiveStamp = stamp;
+        aggressive = Collections.unmodifiableSet(set);
+        record("aggressive config loaded: " + set.size() + " app(s)");
+        return aggressive;
     }
 
     private boolean allowedCaller(String stack) {

@@ -40,7 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 配置界面：勾选需要「划卡保护」的应用。
+ * 配置界面：勾选需要「划卡保护」的应用，并可对单个应用标记「激进」。
  * 未勾选的应用在 hook 层完全不介入，走系统原有行为。
  */
 public class MainActivity extends AppCompatActivity implements AppAdapter.OnToggle {
@@ -52,6 +52,8 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Set<String> selected = new HashSet<>();
+    /** 勾选应用里被标记「激进」的子集：忽略前台服务通知，划卡只杀后台进程。 */
+    private final Set<String> aggressive = new HashSet<>();
     private final List<AppEntry> allEntries = new ArrayList<>();
 
     private AppAdapter adapter;
@@ -138,6 +140,10 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         tvEmpty.setVisibility(View.GONE);
         worker.execute(() -> {
             selected.addAll(ConfigStore.read(getApplicationContext()));
+            selected.removeAll(LOCKED);
+            aggressive.addAll(ConfigStore.readAggressive(getApplicationContext()));
+            // 未勾选的应用不存在激进标记，丢掉历史残留
+            aggressive.retainAll(selected);
             List<AppEntry> entries = buildEntries();
             main.post(() -> {
                 progress.setVisibility(View.GONE);
@@ -166,7 +172,9 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
                 String label = String.valueOf(pm.getApplicationLabel(ai));
                 Drawable icon = pm.getApplicationIcon(ai);
                 boolean locked = LOCKED.contains(pkg);
-                list.add(new AppEntry(pkg, label, icon, locked, !locked && selected.contains(pkg)));
+                boolean sel = !locked && selected.contains(pkg);
+                list.add(new AppEntry(pkg, label, icon, locked,
+                        sel, sel && aggressive.contains(pkg)));
             } catch (Throwable ignored) {
                 // 应用被卸载或不可读，跳过
             }
@@ -197,6 +205,7 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
             selected.add(entry.pkg);
         } else {
             selected.remove(entry.pkg);
+            aggressive.remove(entry.pkg);
         }
         for (int i = 0; i < allEntries.size(); i++) {
             AppEntry e = allEntries.get(i);
@@ -206,6 +215,27 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
             }
         }
         sortEntries(allEntries);
+        applyFilter();
+        updateSummary();
+        dirty = true;
+        scheduleSave();
+    }
+
+    @Override
+    public void onAggressive(AppEntry entry, boolean checked) {
+        if (entry.locked || !entry.selected) return;
+        if (checked) {
+            aggressive.add(entry.pkg);
+        } else {
+            aggressive.remove(entry.pkg);
+        }
+        for (int i = 0; i < allEntries.size(); i++) {
+            AppEntry e = allEntries.get(i);
+            if (e.pkg.equals(entry.pkg)) {
+                allEntries.set(i, e.withAggressive(checked));
+                break;
+            }
+        }
         applyFilter();
         updateSummary();
         dirty = true;
@@ -231,9 +261,17 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         for (String pkg : selected) {
             if (!LOCKED.contains(pkg)) n++;
         }
-        tvSummary.setText(n == 0
-                ? getString(R.string.summary_none)
-                : getString(R.string.summary_count, n));
+        int aggr = 0;
+        for (String pkg : aggressive) {
+            if (selected.contains(pkg) && !LOCKED.contains(pkg)) aggr++;
+        }
+        if (n == 0) {
+            tvSummary.setText(R.string.summary_none);
+        } else if (aggr == 0) {
+            tvSummary.setText(getString(R.string.summary_count, n));
+        } else {
+            tvSummary.setText(getString(R.string.summary_count_aggressive, n, aggr));
+        }
     }
 
     // ───────────────────────── 保存 ─────────────────────────
@@ -255,8 +293,12 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         final List<String> pkgs = new ArrayList<>(selected);
         pkgs.removeAll(LOCKED);
         Collections.sort(pkgs);
+        final List<String> aggr = new ArrayList<>(aggressive);
+        // 只落盘已勾选且不在锁定名单里的激进项
+        aggr.retainAll(pkgs);
+        Collections.sort(aggr);
         worker.execute(() -> {
-            final boolean ok = ConfigStore.write(getApplicationContext(), pkgs);
+            final boolean ok = ConfigStore.write(getApplicationContext(), pkgs, aggr);
             main.post(() -> {
                 if (!ok) {
                     // 写入失败：保持脏标记，下次切后台或勾选时重试

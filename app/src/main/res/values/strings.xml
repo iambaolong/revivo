@@ -3,9 +3,11 @@
     <string name="app_name">Re:vivo</string>
     <string name="module_desc">划卡不强制停止已勾选的应用，保留其通知（系统框架作用域）</string>
 
-    <string name="note_short">勾选的应用只在 vivo 电池管理中未开启「允许后台运行」时生效</string>
+    <string name="note_short">勾选的应用只在 vivo 电池管理中未开启「允许后台运行」时生效；标记「激进」后忽略前台服务通知，划卡只杀后台进程</string>
     <string name="summary_none">尚未勾选任何应用</string>
     <string name="summary_count">已勾选 %1$d 个应用</string>
+    <string name="summary_count_aggressive">已勾选 %1$d 个应用 · 激进 %2$d 个</string>
+    <string name="aggressive_short">激进</string>
     <string name="search_hint">搜索应用</string>
     <string name="locked_hint">系统底层白名单，无法干预</string>
     <string name="empty_apps">没有找到可配置的应用</string>
