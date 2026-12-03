@@ -21,6 +21,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.LogActivity"
+            android:exported="false"
+            android:label="@string/log_title"
+            android:parentActivityName=".ui.MainActivity" />
+
     </application>
 
 </manifest>

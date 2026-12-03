@@ -14,4 +14,21 @@
     <string name="saved">已保存</string>
     <string name="save_failed">保存失败：请在 KernelSU 中允许 KeepNotif 使用 root</string>
     <string name="loading">正在读取应用列表…</string>
+
+    <string name="log_title">日志</string>
+    <string name="log_file">/data/misc/keepnotif/events.log</string>
+    <string name="log_filter_hint">过滤日志</string>
+    <string name="log_refresh">刷新</string>
+    <string name="log_share">导出</string>
+    <string name="log_clear">清空</string>
+    <string name="cancel">取消</string>
+    <string name="log_clear_confirm">将清空 events.log 与 events.log.1，且无法恢复。</string>
+    <string name="log_cleared">日志已清空</string>
+    <string name="log_clear_failed">清空失败：需要 root 权限</string>
+    <string name="log_empty">暂无日志：划掉一张卡后点右上角刷新</string>
+    <string name="log_no_match">没有匹配的日志</string>
+    <string name="log_no_root">读取失败：请在 KernelSU / Magisk 中允许「Re:vivo」使用 root</string>
+    <string name="log_load_failed">读取失败：%1$s</string>
+    <string name="log_share_empty">没有可导出的日志</string>
+    <string name="log_share_subject">Re:vivo 事件日志</string>
 </resources>

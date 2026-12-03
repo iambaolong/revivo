@@ -190,7 +190,8 @@ chown system:system /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/aggres
 - 保存：勾选后 600ms 防抖；`dirty` 标记保证「没改动就不写文件、不弹提示」；`onPause` 静默落盘；
 - 提示：用系统 Toast（`已保存` / `保存失败：请授予 root`）；
 - 沉浸式：targetSdk 37 强制 edge-to-edge，`WindowInsets` 顶部给根布局、底部给列表内边距，让内容能滚到透明导航栏下面；
-- 系统栏图标明暗跟随深浅色：主题里声明 + 运行时 `WindowInsetsControllerCompat` 再明确一次（部分 ROM 不认主题声明）。
+- 系统栏图标明暗跟随深浅色：主题里声明 + 运行时 `WindowInsetsControllerCompat` 再明确一次（部分 ROM 不认主题声明）；
+- 日志页：`LogActivity` 走 `ConfigStore.su()` 读取 `/data/misc/keepnotif` 下的两个日志文件，等宽字体展示，支持过滤 / 刷新 / 清空 / 导出文本。
 
 ## 代码结构
 
@@ -202,7 +203,10 @@ KeepNotif/
 │       ├── MainActivity.java     # 列表、搜索、勾选、防抖保存、沉浸式、系统栏
 │       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关、激进 Chip 与行点击
 │       ├── AppEntry.java         # 列表项数据模型（勾选 + 激进）
-│       └── ConfigStore.java      # su 读写 enabled.txt / aggressive.txt
+│       ├── ConfigStore.java      # su 读写 enabled.txt / aggressive.txt
+│       ├── LogActivity.java      # 应用内日志页（过滤 / 刷新 / 清空 / 导出）
+│       ├── LogAdapter.java       # 日志列表，等宽字体 + 判定词着色
+│       └── LogStore.java         # su 读取 / 清空 events.log（含轮转文件）
 ├── app/src/main/resources/META-INF/xposed/
 │   ├── java_init.list            # 模块入口类
 │   ├── module.prop               # API 版本 / staticScope
@@ -276,7 +280,11 @@ adb shell "su -c 'pm install -r -t /data/local/tmp/revivo.apk'"
 
 ### 1. 事件日志（最常用）
 
-所有判定结果都写在 `/data/misc/keepnotif/events.log`，一行一条，带毫秒时间戳：
+所有判定结果都写在 `/data/misc/keepnotif/events.log`，一行一条，带毫秒时间戳。
+
+App 内也能直接看：主界面右上角「日志」进入日志页，经 su 读取 `events.log` + `events.log.1`（各取末尾若干行），支持关键字过滤、刷新、清空和导出文本；`KEEP` / `KILL_BG` / `PASS` / `SKIP` 会按结果着色。没有 root 时页面会提示去 KernelSU / Magisk 授权。
+
+命令行方式：
 
 ```bash
 su -c 'tail -n 50 /data/misc/keepnotif/events.log'

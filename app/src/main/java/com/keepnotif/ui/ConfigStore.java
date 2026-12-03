@@ -75,7 +75,7 @@ final class ConfigStore {
 
     // ───────────────────────── su ─────────────────────────
 
-    private static final class Result {
+    static final class Result {
         final int code;
         final String out;
 
@@ -89,7 +89,8 @@ final class ConfigStore {
         }
     }
 
-    private static Result su(String script) {
+    /** 执行 su 脚本；日志页也复用这条通道读取 /data/misc/keepnotif。 */
+    static Result su(String script) {
         Process p = null;
         try {
             p = new ProcessBuilder("su", "-c", script).redirectErrorStream(true).start();

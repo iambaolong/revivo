@@ -77,6 +77,13 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
 
         MaterialToolbar toolbar = findViewById(R.id.toolbar);
         toolbar.setTitle(R.string.app_name);
+        toolbar.setOnMenuItemClickListener(item -> {
+            if (item.getItemId() == R.id.action_log) {
+                startActivity(new Intent(this, LogActivity.class));
+                return true;
+            }
+            return false;
+        });
 
         etSearch = findViewById(R.id.etSearch);
         rvApps = findViewById(R.id.rvApps);
