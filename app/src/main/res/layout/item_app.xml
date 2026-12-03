@@ -40,6 +40,16 @@
             android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
+    <com.google.android.material.chip.Chip
+        android:id="@+id/chipModeB"
+        style="@style/Widget.Material3.Chip.Filter"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="8dp"
+        android:checkable="true"
+        android:text="@string/mode_b_short"
+        android:textAppearance="@style/TextAppearance.Material3.LabelMedium" />
+
     <com.google.android.material.materialswitch.MaterialSwitch
         android:id="@+id/swEnabled"
         android:layout_width="wrap_content"

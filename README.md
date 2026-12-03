@@ -46,20 +46,31 @@
 ## 生效范围
 
 - **只对在 App 里勾选的应用生效**，未勾选 = 完全不介入。
-- 勾选应用按 **A 模式**处理：命中划卡清理时检测到前台服务（`FLAG_FOREGROUND_SERVICE`）就跳过强停；没有前台服务则放行原厂 `force-stop`，不看通知数量。
+- 每个勾选的应用可单独选模式，行内 `B` 标记为 B 模式，未标记即 A 模式：
+  - **A 模式**：检测到前台服务（`FLAG_FOREGROUND_SERVICE`）就跳过强停，适合 VPN、音乐播放器、下载器；
+  - **B 模式**：一律强停，随后把通知快照静默重发回来（假通知），适合「杀掉也没关系、但通知想留着」的应用。
 - 只在 vivo **电池管理里该应用未开启「允许后台运行」**时才有意义：已允许后台运行的应用本来就不经过 `forceStopPackage`，模块也看不到调用。
 - QQ（`com.tencent.mobileqq`）、微信（`com.tencent.mm`）由系统底层白名单接管，模块侧三重锁定：hook 直接放行、界面不可勾选、列表沉底。
 - 只拦截**划卡/一键清理**路径（判定见下文 `isCleanPath`）。安装、卸载、清数据、备份等合法强停一律放行。
 
 ## 处理策略
 
-对勾选的应用，命中划卡清理路径时只判断一件事——有没有前台服务：
+A 模式只判断一件事——有没有前台服务：
 
 | 条件 | 处理 | 结果 |
 | --- | --- | --- |
 | 有前台服务通知（`FLAG_FOREGROUND_SERVICE`） | **KEEP**：直接跳过强停 | 进程与通知都保留（音乐 / VPN / 通话 / 下载） |
 | 没有前台服务通知 | **PASS**：放行原厂 `force-stop` | 与原厂行为完全一致，零额外开销 |
 | 通知列表读取失败（判据不可信） | **KEEP**（保守） | 宁可多保留一次，也不误杀靠前台服务存活的应用 |
+
+B 模式不看前台服务，进入前先把通知存成快照：
+
+| 步骤 | 处理 | 结果 |
+| --- | --- | --- |
+| 强停前 | 扫描实时列表，深拷贝该包所有通知 | 记下包名、tag、id、uid、userId |
+| 强停 | **PASS**：照常放行 `force-stop` | 应用被真正清掉，原生通知全部取消 |
+| 600ms 后 | 以原包名、原 uid 调 NMS 补发快照 | 通知栏里通知「还在」，点击仍走原 PendingIntent |
+| 读取失败 | **KEEP**（保守） | 存不下快照就不强停，避免通知直接丢失 |
 
 > A 模式不调用 `killBackgroundProcesses`，也不统计通知条数。判据只有「有没有前台服务」：前台服务通知是服务存活的直接证据，而通知总数受推送代发等场景影响，不适合做决策依据。
 
@@ -72,14 +83,14 @@
 ```
 ┌─────────────────────────────┐        su 写入         ┌──────────────────────────────────┐
 │  Re:vivo App（普通 uid）      │ ───────────────────▶ │ /data/misc/keepnotif/            │
-│  勾选界面 / 搜索 / 保存        │                       │   enabled.txt                    │
+│  勾选界面 / 搜索 / 保存        │                       │   enabled.txt / mode_b.txt       │
 │                             │                       │   system:system 644              │
 └─────────────────────────────┘                       └───────────────┬──────────────────┘
                                                                        │ 按 mtime+size 懒加载
 ┌─────────────────────────────┐        LSPosed 注入                    ▼
 │  system_server               │ ◀── scope = system ── ┌──────────────────────────────┐
 │  ActivityManagerService      │                       │ MainHook（模块代码）           │
-│  NotificationManagerService  │ ◀── hook / 反射读取 ── │ 判定 → KEEP / PASS            │
+│  NotificationManagerService  │ ◀── hook / 反射读取 ── │ 判定 → KEEP / PASS / B        │
 └─────────────────────────────┘                       └──────────────────────────────┘
 ```
 
@@ -122,17 +133,21 @@
 5. 不是划卡清理路径？         → 放行（安装/卸载/设置里手动强停等）
 6. 调用方是 root/shell 或
    pm/backup/storage？        → 放行（adb am force-stop、系统维护）
-7. 读实时通知列表，统计前台服务：
-   ├─ fgs > 0                  → KEEP，return null
-   ├─ 读取失败（known=false）   → KEEP（保守），return null
-   └─ fgs == 0                 → PASS，chain.proceed()
+7. 该包在 mode_b.txt 里？
+   ├─ 是（B 模式）：
+   │   ├─ 扫描失败（known=false） → KEEP（保守），return null
+   │   └─ 深拷贝通知快照 → 记 notif=N → proceed 强停 → 600ms 后补发
+   └─ 否（A 模式）：
+       ├─ fgs > 0                 → KEEP，return null
+       ├─ 扫描失败（known=false）  → KEEP（保守），return null
+       └─ fgs == 0                → PASS，chain.proceed()
 ```
 
 关键判定细节：
 
 - **`isCleanPath`**：`reason` 包含 `clean` 或 `cleaner`，或调用栈里出现 `forceStopPackageByRms` / `RMAms`。vivo 的划卡清理走 RMS，这是区分「用户划卡」与「系统合法强停」的依据。
 - **`allowedCaller`**：调用 uid 为 0（root）或 2000（shell），或栈里出现 `com.android.server.pm` / `backup` / `storage`，说明不是划卡，放行。
-- **勾选名单懒加载**：`enabledApps()` 用 `lastModified() * 1000 + length()` 做指纹，文件一变就重读；文件不存在 = 空集，等于不干预任何应用。
+- **名单懒加载**：`enabledApps()` / `modeBApps()` 都用 `lastModified() * 1000 + length()` 做指纹，文件一变就重读；文件不存在 = 空集。
 
 ### 4. 前台服务判定（为什么不用计数）
 
@@ -145,7 +160,7 @@
 - 集合可能正被系统线程修改，抛异常时最多重试 3 次（间隔 2ms）；
 - 仍失败 → `known=false`，A 模式保守跳过强停。
 
-### 5. 为什么只保留两档
+### 5. A 模式为什么只保留两档
 
 A 模式只回答一个问题：这次划卡会不会打断正在跑的前台服务。
 
@@ -154,22 +169,35 @@ A 模式只回答一个问题：这次划卡会不会打断正在跑的前台服
 
 早期版本还有「只杀后台进程」（`killBackgroundProcesses`）这一档，用来在保通知的同时回收内存；但进程被杀后前台服务也会被销毁，对应的前台服务通知随后仍会被系统取消，收益不稳定。A 模式把它去掉，判定更简单，也不会出现「通知保住了、服务却没了」的半吊子状态。
 
-### 6. 配置写入（App 侧）
+### 6. B 模式：快照与补发
 
-`ConfigStore` 通过 `su -c` 写文件：
+B 模式的目标是「应用真的被清掉，但通知看起来还在」，所以流程是 **快照 → 放行强停 → 延迟补发**：
+
+1. **快照**：强停前扫描 NMS 实时列表，把该包每条通知连同 `tag` / `id` / `uid` / `userId` 一起记下；通知本体用 `Parcel` 写读一遍做深拷贝，避免和原对象共享 `extras`。
+2. **静默化**：拷贝上做四件事——去掉 `FLAG_FOREGROUND_SERVICE`、加 `FLAG_ONLY_ALERT_ONCE`、清空 `sound` / `vibrate` / `defaults` / `fullScreenIntent`，防止补发时再响一次。
+3. **强停**：照常 `chain.proceed()`，应用被正常清掉，原生通知全部取消。
+4. **补发**：延迟 600ms（避开系统异步清理），在独立线程里反射调用 NMS 的 `enqueueNotificationInternal(pkg, opPkg, callingUid, callingPid, tag, id, notification, userId)`。`callingUid` 必须是**应用自己的 uid**，否则这条通知应用以后取消不掉，通知设置页的归属也会错；`callingPid` 用 system_server 自己的 pid。
+
+补发失败会写日志（异常类名 + 包名 + id），签名不匹配时记录 `enqueueNotificationInternal signature not found`。
+
+### 7. 配置写入（App 侧）
+
+`ConfigStore` 通过 `su -c` 写两个文件：`enabled.txt` 是勾选名单，`mode_b.txt` 是其中选择 B 模式的子集。
 
 ```sh
 mkdir -p /data/misc/keepnotif
 printf '%s\n' pkg1 pkg2 > /data/misc/keepnotif/enabled.txt
-chmod 644 /data/misc/keepnotif/enabled.txt
-chown system:system /data/misc/keepnotif/enabled.txt
+printf '%s\n' pkg2 > /data/misc/keepnotif/mode_b.txt
+chmod 644 /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/mode_b.txt
+chown system:system /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/mode_b.txt
 ```
 
-包名只含 `[a-zA-Z0-9._]`，不会被 shell 解释；用 `printf` 而不是 `echo` 是为了保证每行都有换行。写入完成后 hook 侧下一次判定即生效。
+两个文件在同一次 `su` 调用里写完，避免界面状态与 hook 读到的名单不一致。包名只含 `[a-zA-Z0-9._]`，不会被 shell 解释；用 `printf` 而不是 `echo` 是为了保证每行都有换行。写入完成后 hook 侧下一次判定即生效。
 
-### 7. 界面侧要点
+### 8. 界面侧要点
 
 - 应用列表：`queryIntentActivities(ACTION_MAIN + CATEGORY_LAUNCHER)`，排除自己；
+- 每个应用行右侧有一个 `B` 筛选 Chip：只有已勾选的应用才能点，取消勾选会同时清掉 B 标记；
 - 排序：不可干预的（QQ/微信）沉底 → 已勾选优先 → 中文 `Collator` 按名称排序；
 - 保存：勾选后 600ms 防抖；`dirty` 标记保证「没改动就不写文件、不弹提示」；`onPause` 静默落盘；
 - 提示：用系统 Toast（`已保存` / `保存失败：请授予 root`）；
@@ -187,7 +215,7 @@ KeepNotif/
 │       ├── MainActivity.java     # 列表、搜索、勾选、防抖保存、沉浸式、系统栏
 │       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关与行点击
 │       ├── AppEntry.java         # 列表项数据模型
-│       ├── ConfigStore.java      # su 读写 enabled.txt
+│       ├── ConfigStore.java      # su 读写 enabled.txt / mode_b.txt
 │       ├── LogActivity.java      # 应用内日志页（过滤 / 刷新 / 清空 / 导出）
 │       ├── LogAdapter.java       # 日志列表，等宽字体 + 判定词着色
 │       └── LogStore.java         # su 读取 / 清空 events.log（含轮转文件）
@@ -258,7 +286,7 @@ adb shell "su -c 'pm install -r -t /data/local/tmp/revivo.apk'"
 4. 打开 App，按提示在 KernelSU / Magisk 里允许 root（用于写配置）。
 5. 勾选需要保护的应用，看到「已保存」即生效。
 
-**验证是否生效**：划掉一张卡，然后看日志（见下节），出现 `KEEP`（有前台服务，被保留）或 `PASS`（无前台服务，交回系统）即说明模块接管了。
+**验证是否生效**：划掉一张卡，然后看日志（见下节）：出现 `KEEP`（A 模式，有前台服务被保留）、`PASS`（A 模式，无前台服务交回系统）或 `B` + `B repost ... ok=N/N`（B 模式，强停后补发成功）即说明模块接管了。
 
 ## 调试方法
 
@@ -289,9 +317,14 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 | `hooks installed: forceStopPackage=2 via onSystemServerStarting` | 模块注入成功，并 hook 到 2 个重载 |
 | `notif service probe: enqueue=1` | 已拿到通知服务实例（为 0 说明拿不到，所有勾选应用都会保守保留） |
 | `config loaded: 3 app(s) selected` | 勾选名单已重新加载 |
-| `KEEP pkg=... fgs=1 src=live ...` | 有前台服务，跳过强停 |
+| `mode B loaded: 1 app(s)` | B 模式名单已重新加载 |
+| `KEEP pkg=... fgs=1 src=live ...` | A 模式：有前台服务，跳过强停 |
 | `KEEP pkg=... fgs=? src=unknown ...` | 实时列表扫描失败，保守跳过强停 |
-| `PASS pkg=... fgs=0 ...` | 没有前台服务，走原厂强停 |
+| `PASS pkg=... fgs=0 ...` | A 模式：没有前台服务，走原厂强停 |
+| `B pkg=... notif=2 fgs=0 ...` | B 模式：记下 2 条通知快照后放行强停 |
+| `B repost pkg=... ok=2/2` | B 模式补发结果；ok 小于总数说明有通知被 NMS 拒绝 |
+| `B skip pkg=... (scan failed)` | B 模式扫描失败，跳过强停以免丢通知 |
+| `repost failed pkg=... id=...: ...` | 补发失败及异常类型 |
 | `src=unknown` | 实时列表扫描失败 |
 | `SKIP locked pkg=...` | QQ / 微信，模块不介入 |
 | `pass forceStopPackage pkg=... (system path ...)` | 系统合法强停（安装/卸载/备份等），放行 |
@@ -348,16 +381,21 @@ su -c 'ls -l /data/misc/keepnotif/'
 | 改了勾选但行为没变 | `enabled.txt` 没写成（su 未授权）；看 App 是否弹「保存失败」 |
 | 一直是 `src=unknown` | NMS 字段结构变化，实时扫描失败；A 模式会保守跳过强停（应用不会被清理，但会一直被保留） |
 | 装完模块没反应 | 作用域勾错（应为「系统」）、未重启、或 LSPosed 版本不支持 API 101 |
+| B 模式划卡后通知没回来 | 看 `B pkg=...` 与 `B repost ... ok=N/M`；`ok=0` 通常是 `enqueueNotificationInternal` 签名或权限校验不匹配，日志里有异常类型 |
+| B 模式补发后通知响了 | 静默化只能尽力而为：通知渠道本身是高重要性时，部分 ROM 仍会提示一次 |
 
 ## 已知边界与限制
 
-- **A 模式只保护有前台服务的应用**：没有前台服务的应用仍然会被原厂 `force-stop` 清理，通知也会一并取消。这类应用如果需要保活，得让它自己挂前台服务，或者等后续的其它模式。
+- **A 模式只保护有前台服务的应用**：没有前台服务的应用仍然会被原厂 `force-stop` 清理，通知也会一并取消。这类应用如果需要保活，得让它自己挂前台服务；只想留通知就用 B 模式。
+- **B 模式是「假通知」**：重发的是强停前的快照，内容不会再更新；媒体通知的播放控制会失效（MediaSession 已随进程结束），点开只能冷启动应用。应用下次自己发布同 `tag/id` 的通知会覆盖替身，若应用不再发布，替身会一直留到用户划掉。
+- **B 模式跨重启不保留**：通知系统本身不做持久化，重启后所有替身都会消失。
+- **B 模式依赖 NMS 内部方法**：`enqueueNotificationInternal` 的签名和校验随版本变化，换 ROM / 大版本升级后需要看日志确认补发是否成功。
 - **vivo 底层白名单**：QQ、微信等应用划卡不经过 `forceStopPackage`，模块无法也不应干预。
 - **推送代发**：若某 ROM 把通知归属记到推送服务自己名下，按包名扫描会漏判前台服务。
 - **一键清理**：若厂商清理全部任务时走的是另一条路径（非 `forceStopPackage`），需要按 `diag` 抓到的栈另行适配。
 - **其他 ROM**：判定里的 `reason` / 栈关键字是针对 vivo RMS 写的；换 ROM 需要先用 diag 抓一份真实调用再改 `isCleanPath`。
 - **Root 依赖**：配置写入依赖 `su`；没有 root 时只能读、不能改。
-- **不支持多用户/工作资料**：`enabled.txt` 是全局名单。
+- **不支持多用户/工作资料**：`enabled.txt` / `mode_b.txt` 是全局名单。
 
 ## 给 AI / 贡献者的阅读指南
 
@@ -373,7 +411,7 @@ su -c 'ls -l /data/misc/keepnotif/'
 - **不要改 scope**：必须是 `system`；写 `android` 注入不到 `ActivityManagerService`。
 - **不要换回旧 API**：这是 libxposed modern API（`io.github.libxposed:api`，`XposedModule` / `chain.proceed()`），不是 `de.robv.android.xposed`。
 - **返回值语义**：`return null` = 跳过原方法（强停被吞），`chain.proceed()` = 继续原逻辑；写错方向会导致全局禁止强停或完全不生效。
-- **判定顺序不要随意调换**：`diag` → 勾选名单 → LOCKED → clean 路径 → 调用方白名单 → 前台服务判定；顺序变了会误伤系统安装/卸载流程。
+- **判定顺序不要随意调换**：`diag` → 勾选名单 → LOCKED → clean 路径 → 调用方白名单 → 模式选择/前台服务判定；顺序变了会误伤系统安装/卸载流程。
 - **UI 类在 `com.keepnotif.ui` 子包**，用 `R` 资源必须 `import com.keepnotif.R;`。
 - **`MainActivity.onCreate` 里 insets 监听要放在所有 `findViewById` 之后**，否则 lambda 立即执行会 NPE（历史闪退原因）。
 - **新增 hook 点时优先用「方法名 + 参数类型宽松解析」**：不同 Android 版本/厂商签名不一致，硬编码参数下标容易崩。

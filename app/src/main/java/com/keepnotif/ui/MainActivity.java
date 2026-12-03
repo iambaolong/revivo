@@ -52,6 +52,8 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Set<String> selected = new HashSet<>();
+    /** 勾选应用里选择 B 模式的子集：强停后静默重发通知快照。 */
+    private final Set<String> modeB = new HashSet<>();
     private final List<AppEntry> allEntries = new ArrayList<>();
 
     private AppAdapter adapter;
@@ -146,6 +148,9 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         worker.execute(() -> {
             selected.addAll(ConfigStore.read(getApplicationContext()));
             selected.removeAll(LOCKED);
+            modeB.addAll(ConfigStore.readModeB(getApplicationContext()));
+            // 未勾选的应用不存在 B 模式，丢掉历史残留
+            modeB.retainAll(selected);
             List<AppEntry> entries = buildEntries();
             main.post(() -> {
                 progress.setVisibility(View.GONE);
@@ -175,7 +180,8 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
                 Drawable icon = pm.getApplicationIcon(ai);
                 boolean locked = LOCKED.contains(pkg);
                 boolean sel = !locked && selected.contains(pkg);
-                list.add(new AppEntry(pkg, label, icon, locked, sel));
+                list.add(new AppEntry(pkg, label, icon, locked, sel,
+                        sel && modeB.contains(pkg)));
             } catch (Throwable ignored) {
                 // 应用被卸载或不可读，跳过
             }
@@ -206,6 +212,7 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
             selected.add(entry.pkg);
         } else {
             selected.remove(entry.pkg);
+            modeB.remove(entry.pkg);
         }
         for (int i = 0; i < allEntries.size(); i++) {
             AppEntry e = allEntries.get(i);
@@ -217,6 +224,26 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         sortEntries(allEntries);
         applyFilter();
         updateSummary();
+        dirty = true;
+        scheduleSave();
+    }
+
+    @Override
+    public void onModeB(AppEntry entry, boolean checked) {
+        if (entry.locked || !entry.selected) return;
+        if (checked) {
+            modeB.add(entry.pkg);
+        } else {
+            modeB.remove(entry.pkg);
+        }
+        for (int i = 0; i < allEntries.size(); i++) {
+            AppEntry e = allEntries.get(i);
+            if (e.pkg.equals(entry.pkg)) {
+                allEntries.set(i, e.withModeB(checked));
+                break;
+            }
+        }
+        applyFilter();
         dirty = true;
         scheduleSave();
     }
@@ -266,8 +293,12 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         final List<String> pkgs = new ArrayList<>(selected);
         pkgs.removeAll(LOCKED);
         Collections.sort(pkgs);
+        final List<String> bPkgs = new ArrayList<>(modeB);
+        // 只落盘已勾选且不在锁定名单里的 B 模式项
+        bPkgs.retainAll(pkgs);
+        Collections.sort(bPkgs);
         worker.execute(() -> {
-            final boolean ok = ConfigStore.write(getApplicationContext(), pkgs);
+            final boolean ok = ConfigStore.write(getApplicationContext(), pkgs, bPkgs);
             main.post(() -> {
                 if (!ok) {
                     // 写入失败：保持脏标记，下次切后台或勾选时重试

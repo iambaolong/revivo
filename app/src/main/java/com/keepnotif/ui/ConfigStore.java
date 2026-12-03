@@ -10,15 +10,18 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 /**
- * 配置存储：/data/misc/keepnotif/enabled.txt，一行一个包名，勾选的应用划卡时受保护。
+ * 配置存储：/data/misc/keepnotif 下两个文本文件，一行一个包名。
+ *   enabled.txt —— 勾选的应用（划卡时受模块接管）
+ *   mode_b.txt  —— 勾选应用里选择 B 模式的子集；不在其中即为 A 模式
  *
- * 该文件由 system_server 读取（hook 侧），普通 App 无权直接写，因此通过 su 写入。
+ * 文件由 system_server 读取（hook 侧），普通 App 无权直接写，因此通过 su 写入。
  * KernelSU 里给 KeepNotif 授权一次后，后续保存不会再弹窗。
  */
 final class ConfigStore {
 
     static final String DIR = "/data/misc/keepnotif";
     static final String FILE = DIR + "/enabled.txt";
+    static final String MODE_B_FILE = DIR + "/mode_b.txt";
 
     private ConfigStore() {
     }
@@ -32,6 +35,10 @@ final class ConfigStore {
         return readFile(ctx, FILE);
     }
 
+    static Set<String> readModeB(Context ctx) {
+        return readFile(ctx, MODE_B_FILE);
+    }
+
     private static Set<String> readFile(Context ctx, String file) {
         Set<String> out = new LinkedHashSet<>();
         Result r = su("cat " + file + " 2>/dev/null");
@@ -43,12 +50,15 @@ final class ConfigStore {
         return out;
     }
 
-    static boolean write(Context ctx, Collection<String> packages) {
+    static boolean write(Context ctx, Collection<String> packages,
+                         Collection<String> modeB) {
         StringBuilder sb = new StringBuilder();
         sb.append("mkdir -p ").append(DIR).append("; ");
         appendWrite(sb, FILE, packages);
-        sb.append("chmod 644 ").append(FILE).append("; ");
-        sb.append("chown system:system ").append(FILE).append(" 2>/dev/null");
+        appendWrite(sb, MODE_B_FILE, modeB);
+        sb.append("chmod 644 ").append(FILE).append(' ').append(MODE_B_FILE).append("; ");
+        sb.append("chown system:system ").append(FILE).append(' ').append(MODE_B_FILE)
+                .append(" 2>/dev/null");
         return su(sb.toString()).ok();
     }
 

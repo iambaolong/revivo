@@ -2,6 +2,10 @@ package com.keepnotif.hook;
 
 import android.app.Notification;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Parcel;
+import android.os.Process;
 import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -13,6 +17,7 @@ import java.io.FileReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -31,13 +36,21 @@ import io.github.libxposed.api.XposedModuleInterface;
  * 入口：META-INF/xposed/java_init.list；配置：META-INF/xposed/module.prop。
  *
  * 只处理 /data/misc/keepnotif/enabled.txt 里勾选的应用，其余一律放行原厂逻辑。
- * 划卡（reason 含 cleaner）时的 A 模式判定：
- *   1. 该包有前台服务（通知带 FLAG_FOREGROUND_SERVICE）→ 跳过强停，进程保住。
- *      VPN、音乐播放器、下载器等靠前台服务存活的应用因此不会被划卡打断；
- *      这与原生 Android 对这类进程的豁免一致。
- *   2. 没有前台服务 → 放行，走厂商原有 force-stop，零额外开销。
- *   3. 通知列表读取失败（判据不可信）→ 保守跳过强停，宁可多保留也不误杀。
- *      判断依据与扫描统计会写进事件日志（src=live / src=unknown、lists/recs/sbn）。
+ * 划卡（reason 含 cleaner）时按每个应用选择的模式处理：
+ *
+ *   A 模式（mode_b.txt 里没有这个包，默认）：
+ *     1. 有前台服务（通知带 FLAG_FOREGROUND_SERVICE）→ 跳过强停，进程保住。
+ *        VPN、音乐播放器、下载器等靠前台服务存活的应用不会被划卡打断。
+ *     2. 没有前台服务 → 放行，走厂商原有 force-stop，零额外开销。
+ *
+ *   B 模式（mode_b.txt 里有这个包）：
+ *     1. 先把该包当前的通知快照下来（Notification 深拷贝）；
+ *     2. 一律放行 force-stop，让应用被正常清掉；
+ *     3. 延迟几百毫秒后由 system_server 以原包名、原 uid 静默重发快照，
+ *        通知栏里看起来通知还在（假通知），点击仍走原 PendingIntent。
+ *
+ *   两种模式在通知列表读取失败（判据不可信）时都保守跳过强停，宁可多保留也不误杀。
+ *   判断依据与扫描统计会写进事件日志（src=live / src=unknown、lists/recs/sbn）。
  *
  * 调试开关：/data/misc/keepnotif/diag 文件存在 = 只记录不拦截（抓调用栈用），
  * 状态缓存 5 秒，创建或删除后最多 5 秒生效；用完务必删除。
@@ -49,6 +62,10 @@ public final class MainHook extends XposedModule {
     private static final String DIAG_FILE = CFG_DIR + "/diag";
     /** 用户勾选的应用，一行一个包名；文件不存在 = 一个都不管。 */
     private static final String ENABLED_FILE = CFG_DIR + "/enabled.txt";
+    /** B 模式名单：勾选应用里被标记 B 的子集，一行一个包名。 */
+    private static final String MODE_B_FILE = CFG_DIR + "/mode_b.txt";
+    /** 强停后延迟这么久再补发通知，避开系统清理通知的异步动作。 */
+    private static final long REPOST_DELAY_MS = 600;
     /** 事件日志上限：超过后轮转为 events.log.1，避免长期使用无限增长。 */
     private static final long MAX_LOG_BYTES = 256 * 1024;
     private static final Object LOG_LOCK = new Object();
@@ -74,8 +91,14 @@ public final class MainHook extends XposedModule {
     private volatile Set<String> enabled = Collections.emptySet();
     private long enabledStamp = Long.MIN_VALUE;
 
-    /** 通知服务实例，用于读取实时列表判断有没有前台服务。 */
+    /** B 模式名单（按 mode_b.txt 的修改时间懒加载）。 */
+    private volatile Set<String> modeB = Collections.emptySet();
+    private long modeBStamp = Long.MIN_VALUE;
+
+    /** 通知服务实例，用于读取实时列表并补发通知快照。 */
     private volatile Object nmsRef;
+    /** 补发线程：强停返回后延迟重发，避免被系统的清理动作二次取消。 */
+    private volatile Handler repostHandler;
 
     // ───────────────────────── 生命周期 ─────────────────────────
 
@@ -133,7 +156,23 @@ public final class MainHook extends XposedModule {
                     return chain.proceed();
                 }
 
-                NotifState st = notifState(pkg);
+                boolean bMode = modeBApps().contains(pkg);
+                NotifState st = notifState(pkg, bMode);
+
+                if (bMode) {
+                    // B 模式：先记快照，再放行强停，稍后静默补发
+                    if (!st.known) {
+                        record("B skip pkg=" + pkg + " reason=" + reason
+                                + " (scan failed) " + st.diag);
+                        return null;
+                    }
+                    record("B pkg=" + pkg + " reason=" + reason + " notif=" + st.snaps.size()
+                            + " fgs=" + st.fgs + " uid=" + Binder.getCallingUid());
+                    Object ret = chain.proceed();
+                    if (!st.snaps.isEmpty()) scheduleRepost(st.snaps, pkg);
+                    return ret;
+                }
+
                 if (st.fgs > 0) {
                     // A 模式：有前台服务就跳过强停，VPN / 播放器 / 下载器不会被划卡打断
                     record("KEEP pkg=" + pkg + " reason=" + reason
@@ -191,29 +230,51 @@ public final class MainHook extends XposedModule {
         }
     }
 
-    // ───────────────────────── 前台服务判定 ─────────────────────────
+    // ───────────────────────── 通知列表判定 ─────────────────────────
 
-    /** 一次通知列表快照的判读结果。 */
+    /** 一次通知列表扫描的判读结果。 */
     private static final class NotifState {
         /** true = 成功读到实时列表；false = 读取失败，判据不可信。 */
         final boolean known;
         /** 带 FLAG_FOREGROUND_SERVICE 的通知条数。 */
         final int fgs;
+        /** B 模式要补发的通知快照；A 模式下为空。 */
+        final List<NotifSnapshot> snaps;
         final String diag;
 
-        NotifState(boolean known, int fgs, String diag) {
+        NotifState(boolean known, int fgs, List<NotifSnapshot> snaps, String diag) {
             this.known = known;
             this.fgs = fgs;
+            this.snaps = snaps;
             this.diag = diag;
         }
     }
 
+    /** 一条待补发的通知：包名、key 三要素、uid/用户，以及静默化后的副本。 */
+    private static final class NotifSnapshot {
+        final String pkg;
+        final String tag;
+        final int id;
+        final int uid;
+        final int userId;
+        final Notification notif;
+
+        NotifSnapshot(StatusBarNotification sbn) {
+            this.pkg = sbn.getPackageName();
+            this.tag = sbn.getTag();
+            this.id = sbn.getId();
+            this.uid = sbn.getUid();
+            this.userId = sbn.getUserId();
+            this.notif = silentCopy(sbn.getNotification());
+        }
+    }
+
     /**
-     * 读一次通知服务的实时列表，统计该包带前台服务标记的通知条数。
-     * 列表可能正被系统线程修改，遇到并发修改会重试；仍失败则标记 known=false，
-     * 调用方按「判据不可信」保守处理（跳过强停）。
+     * 读一次通知服务的实时列表：统计该包的前台服务通知条数，
+     * B 模式下同时把该包的通知深拷贝成快照用于强停后补发。
+     * 列表可能正被系统线程修改，遇到并发修改会重试；仍失败则标记 known=false。
      */
-    private NotifState notifState(String pkg) {
+    private NotifState notifState(String pkg, boolean withSnapshots) {
         Object nms = nmsRef;
         Throwable last = null;
         if (nms != null) {
@@ -223,6 +284,7 @@ public final class MainHook extends XposedModule {
                     int lists = 0;
                     int recs = 0;
                     int sbns = 0;
+                    List<NotifSnapshot> snaps = new ArrayList<>();
                     for (Field f : nms.getClass().getDeclaredFields()) {
                         if (!Collection.class.isAssignableFrom(f.getType())) continue;
                         f.setAccessible(true);
@@ -239,9 +301,13 @@ public final class MainHook extends XposedModule {
                             if ((sbn.getNotification().flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) {
                                 fgs++;
                             }
+                            if (withSnapshots) {
+                                NotifSnapshot snap = new NotifSnapshot(sbn);
+                                if (snap.notif != null) snaps.add(snap);
+                            }
                         }
                     }
-                    return new NotifState(true, fgs,
+                    return new NotifState(true, fgs, snaps,
                             "lists=" + lists + " recs=" + recs + " sbn=" + sbns);
                 } catch (Throwable t) {
                     last = t;
@@ -252,8 +318,94 @@ public final class MainHook extends XposedModule {
                 }
             }
         }
-        return new NotifState(false, 0,
+        return new NotifState(false, 0, Collections.emptyList(),
                 "scan-failed=" + (last == null ? "no-instance" : last.getClass().getSimpleName()));
+    }
+
+    // ───────────────────────── 通知补发（B 模式） ─────────────────────────
+
+    /**
+     * 深拷贝通知并做静默化处理：去掉前台服务标记，关掉声音/震动/全屏意图，
+     * 避免补发时再响一次。任何失败都返回 null，调用方跳过这一条。
+     */
+    private static Notification silentCopy(Notification src) {
+        if (src == null) return null;
+        Parcel p = Parcel.obtain();
+        try {
+            src.writeToParcel(p, 0);
+            p.setDataPosition(0);
+            Notification copy = Notification.CREATOR.createFromParcel(p);
+            copy.flags &= ~Notification.FLAG_FOREGROUND_SERVICE;
+            copy.flags |= Notification.FLAG_ONLY_ALERT_ONCE;
+            copy.defaults = 0;
+            copy.sound = null;
+            copy.vibrate = null;
+            copy.fullScreenIntent = null;
+            copy.audioAttributes = null;
+            copy.when = System.currentTimeMillis();
+            return copy;
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            p.recycle();
+        }
+    }
+
+    /** 等系统把强停时的取消动作做完再补发，避免刚发的通知又被清掉。 */
+    private void scheduleRepost(List<NotifSnapshot> snaps, String pkg) {
+        Handler h = repostHandler();
+        if (h == null) return;
+        h.postDelayed(() -> {
+            int ok = 0;
+            for (NotifSnapshot s : snaps) {
+                if (repost(s)) ok++;
+            }
+            record("B repost pkg=" + pkg + " ok=" + ok + "/" + snaps.size());
+        }, REPOST_DELAY_MS);
+    }
+
+    private synchronized Handler repostHandler() {
+        if (repostHandler == null) {
+            try {
+                HandlerThread t = new HandlerThread("KeepNotifRepost");
+                t.start();
+                repostHandler = new Handler(t.getLooper());
+            } catch (Throwable t) {
+                record("repost thread failed: " + t);
+            }
+        }
+        return repostHandler;
+    }
+
+    /**
+     * 以原包名、原 uid 调 NMS 的 enqueueNotificationInternal 补发一条通知。
+     * 参数签名随版本略有差异，按「8 个参数且类型匹配」找方法。
+     */
+    private boolean repost(NotifSnapshot s) {
+        Object nms = nmsRef;
+        if (nms == null || s.notif == null) return false;
+        boolean found = false;
+        for (Method m : nms.getClass().getDeclaredMethods()) {
+            if (!"enqueueNotificationInternal".equals(m.getName())) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length != 8) continue;
+            if (p[0] != String.class || p[1] != String.class
+                    || p[2] != int.class || p[3] != int.class
+                    || p[4] != String.class || p[5] != int.class
+                    || p[6] != Notification.class || p[7] != int.class) continue;
+            found = true;
+            try {
+                m.setAccessible(true);
+                m.invoke(nms, s.pkg, s.pkg, s.uid, Process.myPid(),
+                        s.tag, s.id, s.notif, s.userId);
+                return true;
+            } catch (Throwable t) {
+                Throwable c = t.getCause() != null ? t.getCause() : t;
+                record("repost failed pkg=" + s.pkg + " id=" + s.id + ": " + c);
+            }
+        }
+        if (!found) record("repost: enqueueNotificationInternal signature not found");
+        return false;
     }
 
     /** 通知记录对象里取 StatusBarNotification。 */
@@ -372,6 +524,36 @@ public final class MainHook extends XposedModule {
         enabled = Collections.unmodifiableSet(set);
         record("config loaded: " + set.size() + " app(s) selected");
         return enabled;
+    }
+
+    /** B 模式名单（缓存），指纹规则与 enabled.txt 相同。 */
+    private Set<String> modeBApps() {
+        File f = new File(MODE_B_FILE);
+        long stamp;
+        try {
+            stamp = f.lastModified() * 1000 + f.length();
+        } catch (Throwable t) {
+            return modeB;
+        }
+        if (stamp == modeBStamp) return modeB;
+
+        HashSet<String> set = new HashSet<>();
+        if (f.exists()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    if (LOCKED_PACKAGES.contains(line)) continue;
+                    set.add(line);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        modeBStamp = stamp;
+        modeB = Collections.unmodifiableSet(set);
+        record("mode B loaded: " + set.size() + " app(s)");
+        return modeB;
     }
 
     private boolean allowedCaller(String stack) {
