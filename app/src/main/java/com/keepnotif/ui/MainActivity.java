@@ -14,6 +14,7 @@ import android.text.TextWatcher;
 import android.view.View;
 import android.widget.Toast;
 
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -24,6 +25,7 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.progressindicator.CircularProgressIndicator;
 import com.google.android.material.textfield.TextInputEditText;
 import com.keepnotif.R;
@@ -40,10 +42,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 配置界面：勾选需要「划卡保护」的应用。A 模式下，勾选的应用在划卡时只要还有前台服务
- * 就跳过强停，没有前台服务则交回系统原有逻辑。
+ * 主界面：底栏两个 Tab——应用列表与事件日志。
+ * 应用列表勾选需要「划卡保护」的应用，A/B 模式下划卡时分别走保留与原厂强停。
  */
 public class MainActivity extends AppCompatActivity implements AppAdapter.OnToggle {
+
+    private static final String STATE_TAB = "tab";
 
     /** 与 hook 侧保持一致：系统底层已接管，勾选无效。 */
     private static final Set<String> LOCKED = new HashSet<>(Arrays.asList(
@@ -63,6 +67,13 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
     private CircularProgressIndicator progress;
     private android.widget.TextView tvSummary;
 
+    private MaterialToolbar toolbar;
+    private BottomNavigationView bottomNav;
+    private View appPanel;
+    private View logPanelView;
+    private LogPanel logPanel;
+    private int currentTab = R.id.nav_apps;
+
     /** 有未落盘的改动才写文件，避免切后台时无条件保存并弹提示。 */
     private boolean dirty;
 
@@ -75,14 +86,33 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         applySystemBarAppearance();
 
-        MaterialToolbar toolbar = findViewById(R.id.toolbar);
-        toolbar.setTitle(R.string.app_name);
+        toolbar = findViewById(R.id.toolbar);
+        bottomNav = findViewById(R.id.bottomNav);
+        appPanel = findViewById(R.id.appPanel);
+        logPanelView = findViewById(R.id.logPanel);
+        logPanel = new LogPanel(this, logPanelView);
+
         toolbar.setOnMenuItemClickListener(item -> {
-            if (item.getItemId() == R.id.action_log) {
-                startActivity(new Intent(this, LogActivity.class));
+            int id = item.getItemId();
+            if (id == R.id.action_refresh) {
+                logPanel.load();
+                return true;
+            }
+            if (id == R.id.action_clear) {
+                logPanel.confirmClear();
+                return true;
+            }
+            if (id == R.id.action_share) {
+                logPanel.share();
                 return true;
             }
             return false;
+        });
+
+        bottomNav.setOnItemSelectedListener(item -> {
+            if (item.getItemId() == currentTab) return false;
+            switchTab(item.getItemId());
+            return true;
         });
 
         etSearch = findViewById(R.id.etSearch);
@@ -91,16 +121,15 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         progress = findViewById(R.id.progress);
         tvSummary = findViewById(R.id.tvSummary);
 
-        // targetSdk 35+ 强制 edge-to-edge：顶部避开状态栏；
-        // 底部内边距交给列表，让内容滚到透明导航栏下面（真沉浸）
+        // targetSdk 35+ 强制 edge-to-edge：顶部避开状态栏，底部内边距交给底栏
         View root = findViewById(R.id.root);
-        final int listBaseBottom = rvApps.getPaddingBottom();
+        final int navBaseBottom = bottomNav.getPaddingBottom();
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
             Insets bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
             v.setPadding(bars.left, bars.top, bars.right, 0);
-            rvApps.setPadding(rvApps.getPaddingLeft(), rvApps.getPaddingTop(),
-                    rvApps.getPaddingRight(), listBaseBottom + bars.bottom);
+            bottomNav.setPadding(bottomNav.getPaddingLeft(), bottomNav.getPaddingTop(),
+                    bottomNav.getPaddingRight(), navBaseBottom + bars.bottom);
             return WindowInsetsCompat.CONSUMED;
         });
 
@@ -124,6 +153,38 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
         });
 
         loadAll();
+
+        int tab = savedInstanceState == null
+                ? R.id.nav_apps
+                : savedInstanceState.getInt(STATE_TAB, R.id.nav_apps);
+        switchTab(tab);
+        bottomNav.setSelectedItemId(tab);
+    }
+
+    // ───────────────────────── 底栏切换 ─────────────────────────
+
+    private void switchTab(int itemId) {
+        currentTab = itemId;
+        boolean logs = itemId == R.id.nav_logs;
+        appPanel.setVisibility(logs ? View.GONE : View.VISIBLE);
+        logPanelView.setVisibility(logs ? View.VISIBLE : View.GONE);
+
+        toolbar.getMenu().clear();
+        if (logs) {
+            toolbar.setTitle(R.string.log_title);
+            toolbar.setSubtitle(R.string.log_file);
+            getMenuInflater().inflate(R.menu.menu_log, toolbar.getMenu());
+            logPanel.load();
+        } else {
+            toolbar.setTitle(R.string.app_name);
+            toolbar.setSubtitle(null);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt(STATE_TAB, currentTab);
     }
 
     // ───────────────────────── 数据加载 ─────────────────────────
@@ -326,6 +387,7 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
     protected void onDestroy() {
         super.onDestroy();
         main.removeCallbacks(saveTask);
+        logPanel.destroy();
         worker.shutdown();
     }
 }

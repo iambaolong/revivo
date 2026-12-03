@@ -3,10 +3,12 @@
     <string name="app_name">Re:vivo</string>
     <string name="module_desc">划卡不强制停止已勾选的应用，保留其通知（系统框架作用域）</string>
 
-    <string name="note_short">A 模式：有前台服务就跳过强停；B 模式：强停后静默重发通知（假通知）。点行内 B 标记，未标记即 A</string>
+    <string name="note_short">A 模式：有前台服务就跳过强停；B 模式：强停后静默重发通知。点行内模式按钮在 A / B 间切换</string>
     <string name="summary_none">尚未勾选任何应用</string>
     <string name="summary_count">已勾选 %1$d 个应用</string>
-    <string name="mode_b_short">B</string>
+    <string name="tab_apps">应用</string>
+    <string name="mode_a">模式 A</string>
+    <string name="mode_b">模式 B</string>
     <string name="search_hint">搜索应用</string>
     <string name="locked_hint">系统底层白名单，无法干预</string>
     <string name="empty_apps">没有找到可配置的应用</string>

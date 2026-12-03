@@ -46,7 +46,7 @@
 ## 生效范围
 
 - **只对在 App 里勾选的应用生效**，未勾选 = 完全不介入。
-- 每个勾选的应用可单独选模式，行内 `B` 标记为 B 模式，未标记即 A 模式：
+- 每个勾选的应用可单独选模式，行内模式按钮点一下在 `模式 A` / `模式 B` 之间切换（未勾选时置灰）：
   - **A 模式**：检测到前台服务（`FLAG_FOREGROUND_SERVICE`）就跳过强停，适合 VPN、音乐播放器、下载器；
   - **B 模式**：一律强停，随后把通知快照静默重发回来（假通知），适合「杀掉也没关系、但通知想留着」的应用。
 - 只在 vivo **电池管理里该应用未开启「允许后台运行」**时才有意义：已允许后台运行的应用本来就不经过 `forceStopPackage`，模块也看不到调用。
@@ -174,7 +174,7 @@ A 模式只回答一个问题：这次划卡会不会打断正在跑的前台服
 B 模式的目标是「应用真的被清掉，但通知看起来还在」，所以流程是 **快照 → 放行强停 → 延迟补发**：
 
 1. **快照**：强停前扫描 NMS 实时列表，把该包每条通知连同 `tag` / `id` / `uid` / `userId` 一起记下；通知本体用 `Parcel` 写读一遍做深拷贝，避免和原对象共享 `extras`。
-2. **静默化**：拷贝上做四件事——去掉 `FLAG_FOREGROUND_SERVICE`、加 `FLAG_ONLY_ALERT_ONCE`、清空 `sound` / `vibrate` / `defaults` / `fullScreenIntent`，防止补发时再响一次。
+2. **静默化**：拷贝上做四件事——去掉 `FLAG_FOREGROUND_SERVICE`、加 `FLAG_ONLY_ALERT_ONCE`、清空 `sound` / `vibrate` / `defaults` / `fullScreenIntent`，防止补发时再响一次。`when` 保持原值，通知栏显示原通知的时间；但 NMS 的 `postTime` 仍是补发时刻，所以排序/置顶依旧按新通知处理。
 3. **强停**：照常 `chain.proceed()`，应用被正常清掉，原生通知全部取消。
 4. **补发**：延迟 600ms（避开系统异步清理），在独立线程里反射调用 NMS 的 `enqueueNotificationInternal`。不同 Android 版本这个方法的参数个数/类型不一样，所以不写死签名，而是按参数类型填参：`String` 依次是 `pkg` / `opPkg` / `tag`，`int` 依次是 `uid` / `pid` / `id` / `userId`，`Notification` 传快照，`boolean` 传 `false`。`callingUid` 必须是**应用自己的 uid**，否则这条通知应用以后取消不掉，通知设置页的归属也会错；`callingPid` 用 system_server 自己的 pid。
 
@@ -197,13 +197,14 @@ chown system:system /data/misc/keepnotif/enabled.txt /data/misc/keepnotif/mode_b
 ### 8. 界面侧要点
 
 - 应用列表：`queryIntentActivities(ACTION_MAIN + CATEGORY_LAUNCHER)`，排除自己；
-- 每个应用行右侧有一个 `B` 筛选 Chip：只有已勾选的应用才能点，取消勾选会同时清掉 B 标记；
+- 每个应用行右侧有一个模式按钮，显示「模式 A」或「模式 B」，点一下在两者间切换；只有已勾选的应用才能点，取消勾选会退回 A 模式；
+- 底部导航两个 Tab：`应用` 与 `日志`；切到日志 Tab 时工具栏标题变为「日志」，菜单换成刷新 / 分享 / 清空；
 - 排序：不可干预的（QQ/微信）沉底 → 已勾选优先 → 中文 `Collator` 按名称排序；
 - 保存：勾选后 600ms 防抖；`dirty` 标记保证「没改动就不写文件、不弹提示」；`onPause` 静默落盘；
 - 提示：用系统 Toast（`已保存` / `保存失败：请授予 root`）；
 - 沉浸式：targetSdk 37 强制 edge-to-edge，`WindowInsets` 顶部给根布局、底部给列表内边距，让内容能滚到透明导航栏下面；
 - 系统栏图标明暗跟随深浅色：主题里声明 + 运行时 `WindowInsetsControllerCompat` 再明确一次（部分 ROM 不认主题声明）；
-- 日志页：`LogActivity` 走 `ConfigStore.su()` 读取 `/data/misc/keepnotif` 下的两个日志文件，等宽字体展示，支持过滤 / 刷新 / 清空 / 导出文本。
+- 日志 Tab：`LogPanel` 走 `ConfigStore.su()` 读取 `/data/misc/keepnotif` 下的两个日志文件，等宽字体展示，支持过滤 / 刷新 / 清空 / 导出文本。
 
 ## 代码结构
 
@@ -216,7 +217,7 @@ KeepNotif/
 │       ├── AppAdapter.java       # ListAdapter + DiffUtil，开关与行点击
 │       ├── AppEntry.java         # 列表项数据模型
 │       ├── ConfigStore.java      # su 读写 enabled.txt / mode_b.txt
-│       ├── LogActivity.java      # 应用内日志页（过滤 / 刷新 / 清空 / 导出）
+│       ├── LogPanel.java         # 日志 Tab 的视图与逻辑（过滤 / 刷新 / 清空 / 导出）
 │       ├── LogAdapter.java       # 日志列表，等宽字体 + 判定词着色
 │       └── LogStore.java         # su 读取 / 清空 events.log（含轮转文件）
 ├── app/src/main/resources/META-INF/xposed/
@@ -294,7 +295,7 @@ adb shell "su -c 'pm install -r -t /data/local/tmp/revivo.apk'"
 
 所有判定结果都写在 `/data/misc/keepnotif/events.log`，一行一条，带毫秒时间戳。
 
-App 内也能直接看：主界面右上角「日志」进入日志页，经 su 读取 `events.log` + `events.log.1`（各取末尾若干行），支持关键字过滤、刷新、清空和导出文本；`KEEP` / `PASS` / `SKIP` 会按结果着色。没有 root 时页面会提示去 KernelSU / Magisk 授权。
+App 内也能直接看：底栏第二个 Tab「日志」，经 su 读取 `events.log` + `events.log.1`（各取末尾若干行），支持关键字过滤、刷新、清空和导出文本；`KEEP` / `PASS` / `SKIP` 会按结果着色。没有 root 时页面会提示去 KernelSU / Magisk 授权。
 
 命令行方式：
 

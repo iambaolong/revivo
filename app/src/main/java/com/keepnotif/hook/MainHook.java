@@ -351,7 +351,6 @@ public final class MainHook extends XposedModule {
             copy.vibrate = null;
             copy.fullScreenIntent = null;
             copy.audioAttributes = null;
-            copy.when = System.currentTimeMillis();
             return copy;
         } catch (Throwable t) {
             return null;

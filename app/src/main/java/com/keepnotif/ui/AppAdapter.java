@@ -11,11 +11,11 @@ import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.ListAdapter;
 import androidx.recyclerview.widget.RecyclerView;
 
-import com.google.android.material.chip.Chip;
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.keepnotif.R;
 
-/** 应用勾选列表。整行可点；右侧开关切换勾选，B 模式 Chip 只在已勾选时可点。 */
+/** 应用勾选列表。整行可点；右侧开关切换勾选，模式按钮在 A/B 间循环。 */
 final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
 
     interface OnToggle {
@@ -67,13 +67,13 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         h.itemView.setEnabled(enabled);
         h.itemView.setAlpha(item.locked ? 0.6f : 1f);
 
-        // B 模式只对已勾选的应用有意义：未勾选时置灰不可点
-        boolean canModeB = enabled && item.selected;
-        h.modeB.setOnCheckedChangeListener(null);
-        h.modeB.setChecked(canModeB && item.modeB);
-        h.modeB.setEnabled(canModeB);
-        h.modeB.setAlpha(canModeB ? 1f : 0.35f);
-        h.modeB.setOnCheckedChangeListener((btn, checked) -> callback.onModeB(item, checked));
+        // 模式按钮只对已勾选的应用有意义：未勾选时置灰不可点，点一下在 A / B 间切换
+        boolean canMode = enabled && item.selected;
+        h.mode.setText(item.modeB ? R.string.mode_b : R.string.mode_a);
+        h.mode.setSelected(item.modeB);
+        h.mode.setEnabled(canMode);
+        h.mode.setAlpha(canMode ? 1f : 0.35f);
+        h.mode.setOnClickListener(v -> callback.onModeB(item, !item.modeB));
 
         // 复用绑定时先摘掉监听，避免 setChecked 误触发保存
         h.toggle.setOnCheckedChangeListener(null);
@@ -91,7 +91,7 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         final ImageView icon;
         final TextView name;
         final TextView pkg;
-        final Chip modeB;
+        final MaterialButton mode;
         final MaterialSwitch toggle;
 
         VH(@NonNull View itemView) {
@@ -99,7 +99,7 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
             icon = itemView.findViewById(R.id.ivIcon);
             name = itemView.findViewById(R.id.tvName);
             pkg = itemView.findViewById(R.id.tvPkg);
-            modeB = itemView.findViewById(R.id.chipModeB);
+            mode = itemView.findViewById(R.id.btnMode);
             toggle = itemView.findViewById(R.id.swEnabled);
             // 点击整行处理，避免开关自己再触发一次
             toggle.setClickable(false);

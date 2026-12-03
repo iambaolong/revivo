@@ -40,15 +40,19 @@
             android:textColor="?attr/colorOnSurfaceVariant" />
     </LinearLayout>
 
-    <com.google.android.material.chip.Chip
-        android:id="@+id/chipModeB"
-        style="@style/Widget.Material3.Chip.Filter"
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnMode"
+        style="@style/Widget.Material3.Button.OutlinedButton"
         android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
+        android:layout_height="36dp"
         android:layout_marginStart="8dp"
-        android:checkable="true"
-        android:text="@string/mode_b_short"
-        android:textAppearance="@style/TextAppearance.Material3.LabelMedium" />
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minWidth="64dp"
+        android:paddingHorizontal="12dp"
+        android:text="@string/mode_a"
+        android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
+        android:textColor="@color/mode_text" />
 
     <com.google.android.material.materialswitch.MaterialSwitch
         android:id="@+id/swEnabled"
