@@ -176,9 +176,9 @@ B 模式的目标是「应用真的被清掉，但通知看起来还在」，所
 1. **快照**：强停前扫描 NMS 实时列表，把该包每条通知连同 `tag` / `id` / `uid` / `userId` 一起记下；通知本体用 `Parcel` 写读一遍做深拷贝，避免和原对象共享 `extras`。
 2. **静默化**：拷贝上做四件事——去掉 `FLAG_FOREGROUND_SERVICE`、加 `FLAG_ONLY_ALERT_ONCE`、清空 `sound` / `vibrate` / `defaults` / `fullScreenIntent`，防止补发时再响一次。
 3. **强停**：照常 `chain.proceed()`，应用被正常清掉，原生通知全部取消。
-4. **补发**：延迟 600ms（避开系统异步清理），在独立线程里反射调用 NMS 的 `enqueueNotificationInternal(pkg, opPkg, callingUid, callingPid, tag, id, notification, userId)`。`callingUid` 必须是**应用自己的 uid**，否则这条通知应用以后取消不掉，通知设置页的归属也会错；`callingPid` 用 system_server 自己的 pid。
+4. **补发**：延迟 600ms（避开系统异步清理），在独立线程里反射调用 NMS 的 `enqueueNotificationInternal`。不同 Android 版本这个方法的参数个数/类型不一样，所以不写死签名，而是按参数类型填参：`String` 依次是 `pkg` / `opPkg` / `tag`，`int` 依次是 `uid` / `pid` / `id` / `userId`，`Notification` 传快照，`boolean` 传 `false`。`callingUid` 必须是**应用自己的 uid**，否则这条通知应用以后取消不掉，通知设置页的归属也会错；`callingPid` 用 system_server 自己的 pid。
 
-补发失败会写日志（异常类名 + 包名 + id），签名不匹配时记录 `enqueueNotificationInternal signature not found`。
+同一次划卡里 `forceStopPackage` 的重载会互相调用，模块按包名做 2 秒去重，避免补发两遍。补发失败会写日志（异常类名 + 包名 + id）；如果所有候选签名都不匹配，会打印一次 `candidates:` 列表，按真机版本继续适配即可。
 
 ### 7. 配置写入（App 侧）
 
@@ -323,6 +323,8 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 | `PASS pkg=... fgs=0 ...` | A 模式：没有前台服务，走原厂强停 |
 | `B pkg=... notif=2 fgs=0 ...` | B 模式：记下 2 条通知快照后放行强停 |
 | `B repost pkg=... ok=2/2` | B 模式补发结果；ok 小于总数说明有通知被 NMS 拒绝 |
+| `B repost skip pkg=... (nested/duplicate call)` | 同一次划卡的重复/嵌套强停，已去重 |
+| `repost: no usable enqueueNotificationInternal, candidates:` | 没有匹配的补发方法，下面会列出候选签名 |
 | `B skip pkg=... (scan failed)` | B 模式扫描失败，跳过强停以免丢通知 |
 | `repost failed pkg=... id=...: ...` | 补发失败及异常类型 |
 | `src=unknown` | 实时列表扫描失败 |

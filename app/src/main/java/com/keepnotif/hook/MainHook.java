@@ -22,7 +22,9 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.github.libxposed.api.XposedInterface;
@@ -66,6 +68,8 @@ public final class MainHook extends XposedModule {
     private static final String MODE_B_FILE = CFG_DIR + "/mode_b.txt";
     /** 强停后延迟这么久再补发通知，避开系统清理通知的异步动作。 */
     private static final long REPOST_DELAY_MS = 600;
+    /** 同一包在这段时间内的重复强停只补发一次（重载互相调用会进两次）。 */
+    private static final long REPOST_DEDUPE_MS = 2000;
     /** 事件日志上限：超过后轮转为 events.log.1，避免长期使用无限增长。 */
     private static final long MAX_LOG_BYTES = 256 * 1024;
     private static final Object LOG_LOCK = new Object();
@@ -99,6 +103,10 @@ public final class MainHook extends XposedModule {
     private volatile Object nmsRef;
     /** 补发线程：强停返回后延迟重发，避免被系统的清理动作二次取消。 */
     private volatile Handler repostHandler;
+    /** pkg → 上次补发时间，用于去掉同一次划卡里的重复调用。 */
+    private final Map<String, Long> recentRepost = new ConcurrentHashMap<>();
+    /** 签名候选只打一次，避免刷屏。 */
+    private final AtomicBoolean enqueueLogged = new AtomicBoolean();
 
     // ───────────────────────── 生命周期 ─────────────────────────
 
@@ -166,8 +174,9 @@ public final class MainHook extends XposedModule {
                                 + " (scan failed) " + st.diag);
                         return null;
                     }
+                    long appUid = st.snaps.isEmpty() ? -1 : st.snaps.get(0).uid;
                     record("B pkg=" + pkg + " reason=" + reason + " notif=" + st.snaps.size()
-                            + " fgs=" + st.fgs + " uid=" + Binder.getCallingUid());
+                            + " fgs=" + st.fgs + " appUid=" + appUid);
                     Object ret = chain.proceed();
                     if (!st.snaps.isEmpty()) scheduleRepost(st.snaps, pkg);
                     return ret;
@@ -353,6 +362,13 @@ public final class MainHook extends XposedModule {
 
     /** 等系统把强停时的取消动作做完再补发，避免刚发的通知又被清掉。 */
     private void scheduleRepost(List<NotifSnapshot> snaps, String pkg) {
+        // forceStopPackage 的重载会互相调用，同一次划卡可能进两次，只补发一次
+        long now = SystemClock.uptimeMillis();
+        Long last = recentRepost.put(pkg, now);
+        if (last != null && now - last < REPOST_DEDUPE_MS) {
+            record("B repost skip pkg=" + pkg + " (nested/duplicate call)");
+            return;
+        }
         Handler h = repostHandler();
         if (h == null) return;
         h.postDelayed(() -> {
@@ -379,33 +395,79 @@ public final class MainHook extends XposedModule {
 
     /**
      * 以原包名、原 uid 调 NMS 的 enqueueNotificationInternal 补发一条通知。
-     * 参数签名随版本略有差异，按「8 个参数且类型匹配」找方法。
+     * 方法签名随 Android 版本变化（参数个数/类型不同），因此不写死签名，
+     * 而是按参数类型填参：String 依次是 pkg / opPkg / tag，int 依次是
+     * uid / pid / id / userId，Notification 传快照，boolean 传 false。
      */
     private boolean repost(NotifSnapshot s) {
         Object nms = nmsRef;
         if (nms == null || s.notif == null) return false;
         boolean found = false;
-        for (Method m : nms.getClass().getDeclaredMethods()) {
-            if (!"enqueueNotificationInternal".equals(m.getName())) continue;
-            Class<?>[] p = m.getParameterTypes();
-            if (p.length != 8) continue;
-            if (p[0] != String.class || p[1] != String.class
-                    || p[2] != int.class || p[3] != int.class
-                    || p[4] != String.class || p[5] != int.class
-                    || p[6] != Notification.class || p[7] != int.class) continue;
-            found = true;
-            try {
-                m.setAccessible(true);
-                m.invoke(nms, s.pkg, s.pkg, s.uid, Process.myPid(),
-                        s.tag, s.id, s.notif, s.userId);
-                return true;
-            } catch (Throwable t) {
-                Throwable c = t.getCause() != null ? t.getCause() : t;
-                record("repost failed pkg=" + s.pkg + " id=" + s.id + ": " + c);
+        for (Class<?> c = nms.getClass(); c != null; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!"enqueueNotificationInternal".equals(m.getName())) continue;
+                Object[] args = buildArgs(m.getParameterTypes(), s);
+                if (args == null) continue;
+                found = true;
+                try {
+                    m.setAccessible(true);
+                    m.invoke(nms, args);
+                    return true;
+                } catch (Throwable t) {
+                    Throwable cause = t.getCause() != null ? t.getCause() : t;
+                    record("repost failed pkg=" + s.pkg + " id=" + s.id + ": " + cause);
+                }
             }
         }
-        if (!found) record("repost: enqueueNotificationInternal signature not found");
+        if (!found) logEnqueueCandidates(nms);
         return false;
+    }
+
+    /** 按参数类型填参；出现无法识别的参数类型或找不到 Notification 参数时返回 null。 */
+    private static Object[] buildArgs(Class<?>[] p, NotifSnapshot s) {
+        Object[] out = new Object[p.length];
+        int[] ints = {s.uid, Process.myPid(), s.id, s.userId};
+        int str = 0;
+        int num = 0;
+        int notif = 0;
+        for (int i = 0; i < p.length; i++) {
+            Class<?> t = p[i];
+            if (t == String.class) {
+                out[i] = str <= 1 ? s.pkg : s.tag;
+                str++;
+            } else if (t == int.class || t == Integer.class) {
+                out[i] = num < ints.length ? ints[num] : 0;
+                num++;
+            } else if (t == Notification.class) {
+                out[i] = s.notif;
+                notif++;
+            } else if (t == boolean.class || t == Boolean.class) {
+                out[i] = false;
+            } else if (t == long.class || t == Long.class) {
+                out[i] = 0L;
+            } else {
+                return null;
+            }
+        }
+        return notif == 1 ? out : null;
+    }
+
+    /** 补发失败时把候选方法签名打一次，方便按真机版本继续适配。 */
+    private void logEnqueueCandidates(Object nms) {
+        if (!enqueueLogged.compareAndSet(false, true)) return;
+        record("repost: no usable enqueueNotificationInternal, candidates:");
+        for (Class<?> c = nms.getClass(); c != null; c = c.getSuperclass()) {
+            for (Method m : c.getDeclaredMethods()) {
+                if (!m.getName().contains("enqueueNotification")) continue;
+                StringBuilder sb = new StringBuilder("  ").append(m.getName()).append('(');
+                Class<?>[] p = m.getParameterTypes();
+                for (int i = 0; i < p.length; i++) {
+                    if (i > 0) sb.append(", ");
+                    sb.append(p[i].getSimpleName());
+                }
+                record(sb.append(')').toString());
+            }
+        }
     }
 
     /** 通知记录对象里取 StatusBarNotification。 */
