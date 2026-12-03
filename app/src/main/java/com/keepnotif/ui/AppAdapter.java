@@ -11,17 +11,14 @@ import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.ListAdapter;
 import androidx.recyclerview.widget.RecyclerView;
 
-import com.google.android.material.chip.Chip;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.keepnotif.R;
 
-/** 应用勾选列表。整行可点，右侧开关只作状态展示；「激进」是行内独立开关。 */
+/** 应用勾选列表。整行可点，右侧开关只作状态展示。 */
 final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
 
     interface OnToggle {
         void onToggle(AppEntry entry, boolean checked);
-
-        void onAggressive(AppEntry entry, boolean checked);
     }
 
     private static final DiffUtil.ItemCallback<AppEntry> DIFF = new DiffUtil.ItemCallback<AppEntry>() {
@@ -33,7 +30,7 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         @Override
         public boolean areContentsTheSame(@NonNull AppEntry a, @NonNull AppEntry b) {
             return a.selected == b.selected && a.label.equals(b.label)
-                    && a.locked == b.locked && a.aggressive == b.aggressive;
+                    && a.locked == b.locked;
         }
     };
 
@@ -67,15 +64,6 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         h.itemView.setEnabled(enabled);
         h.itemView.setAlpha(item.locked ? 0.6f : 1f);
 
-        // 激进只对已勾选的应用有意义：未勾选时置灰不可点
-        boolean canAggressive = enabled && item.selected;
-        h.aggressive.setOnCheckedChangeListener(null);
-        h.aggressive.setChecked(canAggressive && item.aggressive);
-        h.aggressive.setEnabled(canAggressive);
-        h.aggressive.setAlpha(canAggressive ? 1f : 0.35f);
-        h.aggressive.setOnCheckedChangeListener(
-                (btn, checked) -> callback.onAggressive(item, checked));
-
         // 复用绑定时先摘掉监听，避免 setChecked 误触发保存
         h.toggle.setOnCheckedChangeListener(null);
         h.toggle.setChecked(item.selected);
@@ -92,7 +80,6 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         final ImageView icon;
         final TextView name;
         final TextView pkg;
-        final Chip aggressive;
         final MaterialSwitch toggle;
 
         VH(@NonNull View itemView) {
@@ -100,7 +87,6 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
             icon = itemView.findViewById(R.id.ivIcon);
             name = itemView.findViewById(R.id.tvName);
             pkg = itemView.findViewById(R.id.tvPkg);
-            aggressive = itemView.findViewById(R.id.chipAggressive);
             toggle = itemView.findViewById(R.id.swEnabled);
             // 点击整行处理，避免开关自己再触发一次
             toggle.setClickable(false);

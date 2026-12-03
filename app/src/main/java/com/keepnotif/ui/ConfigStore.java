@@ -10,9 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 /**
- * 配置存储：/data/misc/keepnotif 下两个文本文件，一行一个包名。
- *   enabled.txt    —— 勾选的应用（划卡保护）
- *   aggressive.txt —— 勾选应用里标记「激进」的子集（忽略前台服务通知）
+ * 配置存储：/data/misc/keepnotif/enabled.txt，一行一个包名，勾选的应用划卡时受保护。
  *
  * 该文件由 system_server 读取（hook 侧），普通 App 无权直接写，因此通过 su 写入。
  * KernelSU 里给 KeepNotif 授权一次后，后续保存不会再弹窗。
@@ -21,7 +19,6 @@ final class ConfigStore {
 
     static final String DIR = "/data/misc/keepnotif";
     static final String FILE = DIR + "/enabled.txt";
-    static final String AGGRESSIVE_FILE = DIR + "/aggressive.txt";
 
     private ConfigStore() {
     }
@@ -35,10 +32,6 @@ final class ConfigStore {
         return readFile(ctx, FILE);
     }
 
-    static Set<String> readAggressive(Context ctx) {
-        return readFile(ctx, AGGRESSIVE_FILE);
-    }
-
     private static Set<String> readFile(Context ctx, String file) {
         Set<String> out = new LinkedHashSet<>();
         Result r = su("cat " + file + " 2>/dev/null");
@@ -50,14 +43,12 @@ final class ConfigStore {
         return out;
     }
 
-    static boolean write(Context ctx, Collection<String> packages, Collection<String> aggressive) {
+    static boolean write(Context ctx, Collection<String> packages) {
         StringBuilder sb = new StringBuilder();
         sb.append("mkdir -p ").append(DIR).append("; ");
         appendWrite(sb, FILE, packages);
-        appendWrite(sb, AGGRESSIVE_FILE, aggressive);
-        sb.append("chmod 644 ").append(FILE).append(' ').append(AGGRESSIVE_FILE).append("; ");
-        sb.append("chown system:system ").append(FILE).append(' ').append(AGGRESSIVE_FILE)
-                .append(" 2>/dev/null");
+        sb.append("chmod 644 ").append(FILE).append("; ");
+        sb.append("chown system:system ").append(FILE).append(" 2>/dev/null");
         return su(sb.toString()).ok();
     }
 

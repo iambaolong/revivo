@@ -60,7 +60,6 @@ final class LogAdapter extends RecyclerView.Adapter<LogAdapter.VH> {
 
     /** 只高亮行首的判定词，其余部分保持正文色。 */
     private static int verdictColor(String msg) {
-        if (msg.startsWith("KILL_BG")) return 0xFF4C8DF6;
         if (msg.startsWith("KEEP")) return 0xFF43A047;
         if (msg.startsWith("SKIP")) return 0xFF9E9E9E;
         if (msg.startsWith("PASS")) return 0xFF757575;
