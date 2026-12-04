@@ -330,6 +330,7 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 | `B pkg=... notif=2 fgs=0 ...` | B 模式：记下 2 条通知快照后放行强停 |
 | `KEEP-CANCEL pkg=... sig=cancelAllNotificationsInt (notifications kept)` | B 模式：拦下系统的取消调用，通知原样保留 |
 | `B keep pkg=... (notifications kept by cancel hook, no repost)` | 取消已被拦下，跳过补发 |
+| `B keep pkg=... (cancel intercepted, repost skipped)` | 补发排队后才拦到取消，真正补发前再次确认并跳过 |
 | `B repost pkg=... ok=2/2` | 兜底补发结果；ok 小于总数说明有通知被 NMS 拒绝 |
 | `B repost skip pkg=... (nested/duplicate call)` | 同一次划卡的重复/嵌套强停，已去重 |
 | `repost: no usable enqueueNotificationInternal, candidates:` | 没有匹配的补发方法，下面会列出候选签名 |

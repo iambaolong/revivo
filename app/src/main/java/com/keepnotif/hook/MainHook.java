@@ -411,6 +411,13 @@ public final class MainHook extends XposedModule {
         Handler h = repostHandler();
         if (h == null) return;
         h.postDelayed(() -> {
+            // 取消广播是异步派发的：调度时还没拦到，600ms 内可能就拦到了。
+            // 真正补发前再确认一次，已拦下就不再重复发。
+            Long kept = cancelKept.get(pkg);
+            if (kept != null && SystemClock.uptimeMillis() - kept < REPOST_DEDUPE_MS) {
+                record("B keep pkg=" + pkg + " (cancel intercepted, repost skipped)");
+                return;
+            }
             int ok = 0;
             for (NotifSnapshot s : snaps) {
                 if (repost(s)) ok++;
