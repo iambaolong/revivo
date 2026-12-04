@@ -69,7 +69,7 @@ B 模式不看前台服务，强停前先把通知存成快照，强停时优先
 | --- | --- | --- |
 | 强停前 | 扫描实时列表，深拷贝该包所有通知 | 记下包名、tag、id、uid、userId 作兜底 |
 | 强停 | **PASS**：照常放行 `force-stop` | 应用被真正清掉 |
-| 强停中 | 拦下 `cancelAllNotifications` | 通知原样保留在通知栏，内容 / 时间戳都不变 |
+| 强停中 | 拦下 `cancelAllNotificationsInt` | 通知原样保留在通知栏，内容 / 时间戳都不变 |
 | 若取消动作改走内部方法 | 600ms 后以原包名、原 uid 补发快照 | 兜底：通知栏里通知「还在」 |
 | 读取失败 | **KEEP**（保守） | 存不下快照就不强停，避免通知直接丢失 |
 
@@ -137,7 +137,7 @@ B 模式不看前台服务，强停前先把通知存成快照，强停时优先
 7. 该包在 mode_b.txt 里？
    ├─ 是（B 模式）：
    │   ├─ 扫描失败（known=false） → KEEP（保守），return null
-   │   └─ 深拷贝通知快照 → 记 notif=N → proceed 强停 → 拦 cancelAllNotifications（失败则 600ms 后补发）
+   │   └─ 深拷贝通知快照 → 记 notif=N → proceed 强停 → 拦 cancelAllNotifications*（失败则 600ms 后补发）
    └─ 否（A 模式）：
        ├─ fgs > 0                 → KEEP，return null
        ├─ 扫描失败（known=false）  → KEEP（保守），return null
@@ -176,14 +176,14 @@ B 模式的目标是「应用真的被清掉，但通知看起来还在」，所
 
 1. **快照**：强停前扫描 NMS 实时列表，把该包每条通知连同 `tag` / `id` / `uid` / `userId` 一起记下；通知本体用 `Parcel` 写读一遍做深拷贝，避免和原对象共享 `extras`。
 2. **放行强停**：照常 `chain.proceed()`，应用被正常清掉。
-3. **拦截取消**：强停过程中 system_server 会调 NMS 的 `cancelAllNotifications(pkg, userId)` 清掉该包通知。模块在放行前用 `ThreadLocal` 记下目标包名，在 `cancelAllNotifications` 钩子里对上就返回 `null` 阻止取消，通知原样保留——内容、时间戳、通知渠道全部不变，也不再有「补发会再响一次」的问题。
-4. **补发兜底**：如果某个 ROM 强停清通知不走 `cancelAllNotifications`（异步调用或直接走内部 `cancelAllNotificationsInt`），上面的拦截就不触发；此时按延迟 600ms 用快照补发，效果同样是通知不消失。
+3. **拦截取消**：强停本身并不由 AMS 直接清通知——AMS 在 `finishForceStopPackageLocked` 里让 PackageManager 发 `PACKAGE_RESTARTED` 广播，NMS 收到后才调用 `cancelAllNotificationsInt(callingUid, callingPid, pkg, channelId, …, userId, reason, handleSuperXValue)` 清掉该包通知，内部再 post 到 Handler 执行 `cancelAllNotificationsByListLocked`。因此模块按前缀挂上 NMS 里所有 `cancelAllNotifications*` 重载，并在放行强停前给目标包开 3 秒保护窗口（取参数里出现的包名匹配，兼容不同重载），命中就返回 `null` 阻止取消，通知原样保留——内容、时间戳、通知渠道全不变，也不再有「补发会再响一次」的问题。拦到一次即关闭窗口，之后用户手动划掉通知照常生效。
+4. **补发兜底**：如果某个 ROM 清通知完全不走 `cancelAllNotifications*`（直接删记录或改走私有方法），上面的拦截不触发；此时按延迟 600ms 用快照补发，效果同样是通知不消失。
 
 补发的静默化处理：拷贝上做四件事——去掉 `FLAG_FOREGROUND_SERVICE`、加 `FLAG_ONLY_ALERT_ONCE`、清空 `sound` / `vibrate` / `defaults` / `fullScreenIntent`，防止补发时再响一次。`when` 保持原值，通知栏显示原通知的时间；但 NMS 的 `postTime` 仍是补发时刻，所以排序/置顶依旧按新通知处理。
 
 补发通过反射调用 NMS 的 `enqueueNotificationInternal`，不同 Android 版本这个方法参数个数/类型不一样，所以不写死签名，而是按参数类型填参：`String` 依次是 `pkg` / `opPkg` / `tag`，`int` 依次是 `uid` / `pid` / `id` / `userId`，`Notification` 传快照，`boolean` 传 `false`。`callingUid` 必须是**应用自己的 uid**，否则这条通知应用以后取消不掉，通知设置页的归属也会错；`callingPid` 用 system_server 自己的 pid。
 
-同一次划卡里 `forceStopPackage` 的重载会互相调用，模块按包名做 2 秒去重，避免补发两遍；如果 `cancelAllNotifications` 已成功拦下，则直接跳过补发。补发失败会写日志（异常类名 + 包名 + id）；如果所有候选签名都不匹配，会打印一次 `candidates:` 列表，按真机版本继续适配即可。
+同一次划卡里 `forceStopPackage` 的重载会互相调用，模块按包名做 2 秒去重，避免补发两遍；如果 `cancelAllNotifications*` 已成功拦下，则直接跳过补发。补发失败会写日志（异常类名 + 包名 + id）；如果所有候选签名都不匹配，会打印一次 `candidates:` 列表，按真机版本继续适配即可。
 
 ### 7. 配置写入（App 侧）
 
@@ -328,7 +328,7 @@ su -c 'tail -n 20 /data/misc/keepnotif/events.log.1'
 | `KEEP pkg=... fgs=? src=unknown ...` | 实时列表扫描失败，保守跳过强停 |
 | `PASS pkg=... fgs=0 ...` | A 模式：没有前台服务，走原厂强停 |
 | `B pkg=... notif=2 fgs=0 ...` | B 模式：记下 2 条通知快照后放行强停 |
-| `KEEP-CANCEL pkg=... (notifications kept)` | B 模式：拦下系统的 `cancelAllNotifications`，通知原样保留 |
+| `KEEP-CANCEL pkg=... sig=cancelAllNotificationsInt (notifications kept)` | B 模式：拦下系统的取消调用，通知原样保留 |
 | `B keep pkg=... (notifications kept by cancel hook, no repost)` | 取消已被拦下，跳过补发 |
 | `B repost pkg=... ok=2/2` | 兜底补发结果；ok 小于总数说明有通知被 NMS 拒绝 |
 | `B repost skip pkg=... (nested/duplicate call)` | 同一次划卡的重复/嵌套强停，已去重 |
@@ -391,7 +391,7 @@ su -c 'ls -l /data/misc/keepnotif/'
 | 改了勾选但行为没变 | `enabled.txt` 没写成（su 未授权）；看 App 是否弹「保存失败」 |
 | 一直是 `src=unknown` | NMS 字段结构变化，实时扫描失败；A 模式会保守跳过强停（应用不会被清理，但会一直被保留） |
 | 装完模块没反应 | 作用域勾错（应为「系统」）、未重启、或 LSPosed 版本不支持 API 101 |
-| B 模式划卡后通知没回来 | 看 `B pkg=...`、`KEEP-CANCEL ...` 与 `B repost ... ok=N/M`；若没有 `KEEP-CANCEL` 且 `ok=0`，通常是 ROM 清通知不走 `cancelAllNotifications`、且 `enqueueNotificationInternal` 签名或权限校验不匹配，日志里有异常类型 |
+| B 模式划卡后通知没回来 | 看 `B pkg=...`、`KEEP-CANCEL ...` 与 `B repost ... ok=N/M`；若没有 `KEEP-CANCEL` 且 `ok=0`，通常是 ROM 清通知不走 `cancelAllNotifications*`、且 `enqueueNotificationInternal` 签名或权限校验不匹配，日志里有异常类型 |
 | B 模式补发后通知响了 | 只有兜底补发路径才会涉及声音；静默化只能尽力而为，通知渠道本身是高重要性时，部分 ROM 仍会提示一次 |
 
 ## 已知边界与限制
@@ -399,7 +399,7 @@ su -c 'ls -l /data/misc/keepnotif/'
 - **A 模式只保护有前台服务的应用**：没有前台服务的应用仍然会被原厂 `force-stop` 清理，通知也会一并取消。这类应用如果需要保活，得让它自己挂前台服务；只想留通知就用 B 模式。
 - **B 模式是「假通知」**：通知栏里那条还在，但应用进程已经没了，所以内容不会再更新；媒体通知的播放控制会失效（MediaSession 已随进程结束），点开只能冷启动应用。应用下次自己发布同 `tag/id` 的通知会更新它，若应用不再发布，它会一直留到用户划掉或重启。
 - **B 模式跨重启不保留**：通知系统本身不做持久化，重启后所有保留/补发的通知都会消失。
-- **B 模式依赖 NMS 内部方法**：优先依赖 `cancelAllNotifications`（不同 ROM 的清通知路径可能不同），兜底依赖 `enqueueNotificationInternal` 的签名和校验。换 ROM / 大版本升级后需要看日志确认是走了拦截还是补发。
+- **B 模式依赖 NMS 内部方法**：优先依赖 `cancelAllNotifications*`（不同 ROM 的清通知路径可能不同：本机实测是 `PACKAGE_RESTARTED` 广播 → `cancelAllNotificationsInt`），兜底依赖 `enqueueNotificationInternal` 的签名和校验。换 ROM / 大版本升级后需要看日志确认是走了拦截还是补发。
 - **vivo 底层白名单**：QQ、微信等应用划卡不经过 `forceStopPackage`，模块无法也不应干预。
 - **推送代发**：若某 ROM 把通知归属记到推送服务自己名下，按包名扫描会漏判前台服务。
 - **一键清理**：若厂商清理全部任务时走的是另一条路径（非 `forceStopPackage`），需要按 `diag` 抓到的栈另行适配。

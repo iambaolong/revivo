@@ -106,10 +106,12 @@ public final class MainHook extends XposedModule {
     private volatile Handler repostHandler;
     /** pkg → 上次补发时间，用于去掉同一次划卡里的重复调用。 */
     private final Map<String, Long> recentRepost = new ConcurrentHashMap<>();
-    /** 当前线程正在放行的划卡强停包名（B 模式），cancelAllNotifications hook 用它精确关联。 */
-    private final ThreadLocal<String> stoppingPkg = new ThreadLocal<>();
-    /** pkg → 最近被 cancel hook 拦截保留的时间，用于跳过同一次强停的补发。 */
+    /** pkg → 保护窗口截止时间：B 模式强停后一段时间内，该包的取消通知一律拦下（覆盖异步取消）。 */
+    private final Map<String, Long> keepWindow = new ConcurrentHashMap<>();
+    /** pkg → 最近被 cancel 钩子拦截保留的时间，用于跳过同一次强停的补发。 */
     private final Map<String, Long> cancelKept = new ConcurrentHashMap<>();
+    /** B 模式保护窗口长度：强停时系统清通知可能异步执行，留足余量。 */
+    private static final long KEEP_WINDOW_MS = 3000;
     /** 签名候选只打一次，避免刷屏。 */
     private final AtomicBoolean enqueueLogged = new AtomicBoolean();
 
@@ -182,13 +184,8 @@ public final class MainHook extends XposedModule {
                     long appUid = st.snaps.isEmpty() ? -1 : st.snaps.get(0).uid;
                     record("B pkg=" + pkg + " reason=" + reason + " notif=" + st.snaps.size()
                             + " fgs=" + st.fgs + " appUid=" + appUid);
-                    Object ret;
-                    stoppingPkg.set(pkg);
-                    try {
-                        ret = chain.proceed();
-                    } finally {
-                        stoppingPkg.remove();
-                    }
+                    keepWindow.put(pkg, SystemClock.uptimeMillis() + KEEP_WINDOW_MS);
+                    Object ret = chain.proceed();
                     if (!st.snaps.isEmpty()) scheduleRepost(st.snaps, pkg);
                     return ret;
                 }
@@ -237,21 +234,28 @@ public final class MainHook extends XposedModule {
                     return chain.proceed();
                 });
 
-                // ── cancelAllNotifications：B 模式强停时拦下系统清通知的动作，让通知原样保留 ──
-                nc += hookAll(nms, "cancelAllNotifications", chain -> {
-                    String pkg = firstString(chain.getArgs());
-                    if (pkg == null) return chain.proceed();
+                // ── cancelAllNotifications*：B 模式强停期间拦下系统清通知的动作，让通知原样保留 ──
+                // 反编译确认（vivo X200 Pro mini / services.jar）：强停并不由 AMS 直接清通知，
+                // 而是 PackageManager 发 PACKAGE_RESTARTED 广播，NMS 收到后调
+                // cancelAllNotificationsInt(MY_UID, MY_PID, pkg, null, 0, 0, userId, reason, 2)。
+                // 该方法内部再 post 到 mHandler 执行 cancelAllNotificationsByListLocked，
+                // 所以按前缀拦下 Int / ByListLocked 任一重载都能阻止删除；公有
+                // cancelAllNotifications 很少被系统内部调用，不能只挂它。
+                nc += hookAllPrefix(nms, "cancelAllNotifications", chain -> {
+                    List<Object> args = chain.getArgs();
                     if (diagOn()) {
-                        record("DIAG cancelAllNotifications pkg=" + pkg
-                                + " sig=" + chain.getExecutable()
+                        record("DIAG " + chain.getExecutable() + " args=" + describe(args)
                                 + " uid=" + Binder.getCallingUid() + "\n"
                                 + Log.getStackTraceString(new Throwable()));
                         return chain.proceed();
                     }
-                    // 只拦「本次划卡强停」触发的取消：stoppingPkg 由 forceStopPackage hook 在放行前设置
-                    if (!pkg.equals(stoppingPkg.get())) return chain.proceed();
+                    String pkg = keptPkg(args);
+                    if (pkg == null) return chain.proceed();
                     cancelKept.put(pkg, SystemClock.uptimeMillis());
-                    record("KEEP-CANCEL pkg=" + pkg + " (notifications kept)");
+                    // 拦完这一次就把窗口关掉：强停的取消只来一次，之后用户手动划掉通知应正常工作
+                    keepWindow.remove(pkg);
+                    record("KEEP-CANCEL pkg=" + pkg + " sig=" + chain.getExecutable().getName()
+                            + " (notifications kept)");
                     return null; // 阻止取消，通知原样留在通知栏
                 });
             }
@@ -668,15 +672,50 @@ public final class MainHook extends XposedModule {
         int count = 0;
         for (Method m : clazz.getDeclaredMethods()) {
             if (!m.getName().equals(name)) continue;
-            try {
-                m.setAccessible(true);
-                hook(m).intercept(hooker);
-                count++;
-            } catch (Throwable t) {
-                log(Log.ERROR, TAG, "hook failed: " + m, t);
-            }
+            if (hookOne(m, hooker)) count++;
         }
         return count;
+    }
+
+    /** 挂上类里所有名字以 prefix 开头的方法（重载签名随 ROM 变化时用）。 */
+    private int hookAllPrefix(Class<?> clazz, String prefix, XposedInterface.Hooker hooker) {
+        int count = 0;
+        for (Method m : clazz.getDeclaredMethods()) {
+            if (!m.getName().startsWith(prefix)) continue;
+            if (hookOne(m, hooker)) count++;
+        }
+        return count;
+    }
+
+    private boolean hookOne(Method m, XposedInterface.Hooker hooker) {
+        try {
+            m.setAccessible(true);
+            hook(m).intercept(hooker);
+            return true;
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hook failed: " + m, t);
+            return false;
+        }
+    }
+
+    /**
+     * 从参数里找处于保护窗口内的包名，顺便清掉过期项。
+     * 只认窗口内的包，避免影响应用自己取消通知、A 模式、卸载等正常路径。
+     */
+    private String keptPkg(List<Object> args) {
+        long now = SystemClock.uptimeMillis();
+        for (Object o : args) {
+            if (!(o instanceof String)) continue;
+            String s = (String) o;
+            Long exp = keepWindow.get(s);
+            if (exp == null) continue;
+            if (now > exp) {
+                keepWindow.remove(s);
+                continue;
+            }
+            return s;
+        }
+        return null;
     }
 
     private Class<?> tryLoad(ClassLoader cl, String name) {
