@@ -47,9 +47,10 @@ import io.github.libxposed.api.XposedModuleInterface;
  *
  *   B 模式（mode_b.txt 里有这个包）：
  *     1. 先把该包当前的通知快照下来（Notification 深拷贝）；
- *     2. 一律放行 force-stop，让应用被正常清掉；
- *     3. 延迟几百毫秒后由 system_server 以原包名、原 uid 静默重发快照，
- *        通知栏里看起来通知还在（假通知），点击仍走原 PendingIntent。
+ *     2. 放行 force-stop，让应用被正常清掉；
+ *     3. 优先拦下强停时系统的 cancelAllNotifications，通知原样保留（内容、时间戳都原始）；
+ *     4. 若该 ROM 强停不走 cancelAllNotifications（异步或改走内部方法），
+ *        则兜底延迟补发快照，效果同样是不让通知消失。
  *
  *   两种模式在通知列表读取失败（判据不可信）时都保守跳过强停，宁可多保留也不误杀。
  *   判断依据与扫描统计会写进事件日志（src=live / src=unknown、lists/recs/sbn）。
@@ -105,6 +106,10 @@ public final class MainHook extends XposedModule {
     private volatile Handler repostHandler;
     /** pkg → 上次补发时间，用于去掉同一次划卡里的重复调用。 */
     private final Map<String, Long> recentRepost = new ConcurrentHashMap<>();
+    /** 当前线程正在放行的划卡强停包名（B 模式），cancelAllNotifications hook 用它精确关联。 */
+    private final ThreadLocal<String> stoppingPkg = new ThreadLocal<>();
+    /** pkg → 最近被 cancel hook 拦截保留的时间，用于跳过同一次强停的补发。 */
+    private final Map<String, Long> cancelKept = new ConcurrentHashMap<>();
     /** 签名候选只打一次，避免刷屏。 */
     private final AtomicBoolean enqueueLogged = new AtomicBoolean();
 
@@ -177,7 +182,13 @@ public final class MainHook extends XposedModule {
                     long appUid = st.snaps.isEmpty() ? -1 : st.snaps.get(0).uid;
                     record("B pkg=" + pkg + " reason=" + reason + " notif=" + st.snaps.size()
                             + " fgs=" + st.fgs + " appUid=" + appUid);
-                    Object ret = chain.proceed();
+                    Object ret;
+                    stoppingPkg.set(pkg);
+                    try {
+                        ret = chain.proceed();
+                    } finally {
+                        stoppingPkg.remove();
+                    }
                     if (!st.snaps.isEmpty()) scheduleRepost(st.snaps, pkg);
                     return ret;
                 }
@@ -213,9 +224,10 @@ public final class MainHook extends XposedModule {
                 log(Log.WARN, TAG, sb.toString());
             }
 
-            // ── 只挂 enqueue：拿到通知服务实例，用来扫描实时列表里的前台服务标记 ──
+            // ── enqueue：拿到通知服务实例，用来扫描实时列表里的前台服务标记 ──
             Class<?> nms = tryLoad(cl, "com.android.server.notification.NotificationManagerService");
             int ne = 0;
+            int nc = 0;
             if (nms != null) {
                 ne += hookAll(nms, "enqueueNotificationInternal", chain -> {
                     if (nmsRef == null) {
@@ -224,8 +236,26 @@ public final class MainHook extends XposedModule {
                     }
                     return chain.proceed();
                 });
+
+                // ── cancelAllNotifications：B 模式强停时拦下系统清通知的动作，让通知原样保留 ──
+                nc += hookAll(nms, "cancelAllNotifications", chain -> {
+                    String pkg = firstString(chain.getArgs());
+                    if (pkg == null) return chain.proceed();
+                    if (diagOn()) {
+                        record("DIAG cancelAllNotifications pkg=" + pkg
+                                + " sig=" + chain.getExecutable()
+                                + " uid=" + Binder.getCallingUid() + "\n"
+                                + Log.getStackTraceString(new Throwable()));
+                        return chain.proceed();
+                    }
+                    // 只拦「本次划卡强停」触发的取消：stoppingPkg 由 forceStopPackage hook 在放行前设置
+                    if (!pkg.equals(stoppingPkg.get())) return chain.proceed();
+                    cancelKept.put(pkg, SystemClock.uptimeMillis());
+                    record("KEEP-CANCEL pkg=" + pkg + " (notifications kept)");
+                    return null; // 阻止取消，通知原样留在通知栏
+                });
             }
-            record("notif service probe: enqueue=" + ne);
+            record("notif service probe: enqueue=" + ne + " cancel=" + nc);
             if (ne == 0) {
                 // 拿不到实例就无法判断前台服务，所有勾选应用都会保守跳过强停
                 record("WARN nms instance unavailable, all selected apps will be kept");
@@ -361,8 +391,14 @@ public final class MainHook extends XposedModule {
 
     /** 等系统把强停时的取消动作做完再补发，避免刚发的通知又被清掉。 */
     private void scheduleRepost(List<NotifSnapshot> snaps, String pkg) {
-        // forceStopPackage 的重载会互相调用，同一次划卡可能进两次，只补发一次
         long now = SystemClock.uptimeMillis();
+        // cancelAllNotifications 已被拦下 → 通知原样保留，不再补发，避免重复
+        Long keptAt = cancelKept.get(pkg);
+        if (keptAt != null && now - keptAt < REPOST_DEDUPE_MS) {
+            record("B keep pkg=" + pkg + " (notifications kept by cancel hook, no repost)");
+            return;
+        }
+        // forceStopPackage 的重载会互相调用，同一次划卡可能进两次，只补发一次
         Long last = recentRepost.put(pkg, now);
         if (last != null && now - last < REPOST_DEDUPE_MS) {
             record("B repost skip pkg=" + pkg + " (nested/duplicate call)");
