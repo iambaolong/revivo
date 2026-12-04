@@ -70,7 +70,6 @@ final class AppAdapter extends ListAdapter<AppEntry, AppAdapter.VH> {
         // 模式按钮只对已勾选的应用有意义：未勾选时置灰不可点，点一下在 A / B 间切换
         boolean canMode = enabled && item.selected;
         h.mode.setText(item.modeB ? R.string.mode_b : R.string.mode_a);
-        h.mode.setSelected(item.modeB);
         h.mode.setEnabled(canMode);
         h.mode.setAlpha(canMode ? 1f : 0.35f);
         h.mode.setOnClickListener(v -> callback.onModeB(item, !item.modeB));
