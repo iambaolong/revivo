@@ -3,45 +3,15 @@
 [![Release](https://img.shields.io/github/v/release/iambaolong/revivo)](https://github.com/iambaolong/revivo/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-一款 LSPosed 模块：**在 vivo（OriginOS）上划掉任务卡时，不再对勾选的应用滥用 `force-stop`，把通知保住。**
+一款 LSPosed 模块：**在 vivo（OriginOS）上划掉任务卡时，把vpn留住，把通知保住。**
 
-模块按 **A 模式**工作：划卡时只要该应用还有前台服务，就跳过强停，进程与通知都保留；没有前台服务才交回系统强停。适合 VPN、音乐播放器、下载器等靠前台服务存活的应用。
-
-未勾选的应用完全不干涉，走系统原有逻辑。QQ、微信由系统底层白名单接管，模块侧锁定、不可勾选。
+未勾选的应用完全不干涉，走系统原有逻辑。
 
 - 适用：vivo PD2419 / Android 17（OriginOS 7）实测通过，其他走 `forceStopPackage` 的 ROM 理论上通用
 - 依赖：LSPosed 2.x（libxposed modern API）+ Root（KernelSU / Magisk / Apatch）
 - 只读勾选名单，不联网、不上报、不改系统文件
 
 ---
-
-## 目录
-
-- [它解决什么问题](#它解决什么问题)
-- [生效范围](#生效范围)
-- [处理策略](#处理策略)
-- [实现方法](#实现方法)
-- [代码结构](#代码结构)
-- [构建](#构建)
-- [安装与使用](#安装与使用)
-- [调试方法](#调试方法)
-- [已知边界与限制](#已知边界与限制)
-- [给 AI / 贡献者的阅读指南](#给-ai--贡献者的阅读指南)
-- [许可证](#许可证)
-
----
-
-## 它解决什么问题
-
-原生 Android 划掉任务卡，只是把任务从「最近任务」里移除，进程继续按系统内存策略活着，通知也不会消失。
-
-国产 ROM 的「清理」通常是直接调用 `ActivityManagerService.forceStopPackage(pkg, userId, reason)`：
-
-- 进程被强停；
-- 该应用的所有通知被连带取消；
-- 应用被标记为 stopped，直到用户再次手动打开（广播、闹钟、JobScheduler 全部失效）。
-
-结果就是：划一张卡，音乐断了、VPN 断了、刚收到的消息通知也没了。本模块把「划卡」和「强停」拆开，对勾选的应用改用更温和的处理。
 
 ## 生效范围
 
