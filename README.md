@@ -9,9 +9,9 @@ Re:vivo 是一款面向 vivo OriginOS 的 LSPosed 模块。划掉最近任务时
 | 模式 | 划卡时的行为 |
 | --- | --- |
 | **A（默认）** | 检测到前台服务通知时跳过强停，保留进程和通知；未检测到则交给系统处理。适合播放器、VPN 等。 |
-| **B** | 照常强停应用，但尝试保留原通知，不重发。通知留在通知栏不代表应用仍在运行。 |
+| **B** | 照常强停应用，但尝试保留原通知。通知留在通知栏不代表应用仍在运行。 |
 
-已在 vivo X200 Pro mini（PD2419，OriginOS 7 / Android 17）验证，其他 ROM 不保证兼容。需 Root 和支持 Modern Xposed API 101 的 LSPosed。在 LSPosed 中启用模块，作用域选择「系统」（`system`），重启后打开 App 授予 Root，再勾选应用。QQ、微信由系统白名单处理，模块不介入。
+已在 vivo X200 Pro mini（PD2419，OriginOS 7 / Android 17）验证，其他 ROM 不保证兼容。需 Root 和支持 Modern Xposed API 101 的 LSPosed。在 LSPosed 中启用模块，作用域选择「系统」（`system`），重启后打开 App 授予 Root，再勾选应用。QQ、微信由系统处理，模块不介入。
 
 ## Hook 原理
 
