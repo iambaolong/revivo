@@ -3,9 +3,17 @@
     <string name="app_name">Re:vivo</string>
     <string name="module_desc">划卡不强制停止已勾选的应用，保留其通知（系统框架作用域）</string>
 
-    <string name="note_short">A 模式：有前台服务就跳过强停；B 模式：强停后保留原通知。点行内模式按钮在 A / B 间切换</string>
+    <string name="note_short">A 模式：有前台服务就跳过强停，排在最前；B 模式：强停后保留原通知。点行内按钮在 A / B 间切换</string>
     <string name="summary_none">尚未勾选任何应用</string>
-    <string name="summary_count">已勾选 %1$d 个应用</string>
+    <string name="summary_count">已勾选 %1$d 个应用（A %2$d · B %3$d）</string>
+    <string name="group_a">A 模式 · 跳过强停</string>
+    <string name="group_a_hint">有前台服务通知时保留进程与通知 · %1$d 个应用</string>
+    <string name="group_b">B 模式 · 强停后保留通知</string>
+    <string name="group_b_hint">照常强停应用，仅保留原通知 · %1$d 个应用</string>
+    <string name="group_other">未勾选</string>
+    <string name="group_other_hint">未纳入划卡保护 · %1$d 个应用</string>
+    <string name="group_locked">系统白名单</string>
+    <string name="group_locked_hint">QQ、微信由系统处理，模块不介入 · %1$d 个应用</string>
     <string name="tab_apps">应用</string>
     <string name="mode_a">A</string>
     <string name="mode_b">B</string>

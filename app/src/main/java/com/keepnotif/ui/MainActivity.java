@@ -252,16 +252,24 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
     }
 
     /**
-     * 排序规则：不可干预的应用（QQ/微信）沉底 → 已勾选优先置顶 → 名称中文排序。
-     * 加载时和每次勾选变化后都调用，勾选的项立即浮到顶部。
+     * 分组顺序：A 模式应用置顶 → B 模式应用 → 未勾选 → 系统白名单（QQ/微信）沉底。
+     * 加载时和每次勾选/切模式后都调用，组内按名称中文排序。
      */
     private static void sortEntries(List<AppEntry> list) {
         Collator collator = Collator.getInstance(Locale.CHINA);
         Collections.sort(list, (a, b) -> {
-            if (a.locked != b.locked) return a.locked ? 1 : -1;
-            if (a.selected != b.selected) return a.selected ? -1 : 1;
+            int ra = groupRank(a);
+            int rb = groupRank(b);
+            if (ra != rb) return Integer.compare(ra, rb);
             return collator.compare(a.label, b.label);
         });
+    }
+
+    /** 0 = A 模式，1 = B 模式，2 = 未勾选，3 = 系统白名单。 */
+    private static int groupRank(AppEntry e) {
+        if (e.locked) return 3;
+        if (!e.selected) return 2;
+        return e.modeB ? 1 : 0;
     }
 
     // ───────────────────────── 交互 ─────────────────────────
@@ -304,34 +312,65 @@ public class MainActivity extends AppCompatActivity implements AppAdapter.OnTogg
                 break;
             }
         }
+        // A/B 切换会换组：重排后条目立即移到对应分组
+        sortEntries(allEntries);
         applyFilter();
+        updateSummary();
         dirty = true;
         scheduleSave();
     }
 
     private void applyFilter() {
         String q = etSearch.getText() == null ? "" : etSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
-        List<AppEntry> out = new ArrayList<>();
+        List<AppEntry> hits = new ArrayList<>();
         for (AppEntry e : allEntries) {
             if (q.isEmpty()
                     || e.label.toLowerCase(Locale.ROOT).contains(q)
                     || e.pkg.toLowerCase(Locale.ROOT).contains(q)) {
-                out.add(e);
+                hits.add(e);
             }
         }
-        adapter.submitList(out);
-        tvEmpty.setVisibility(out.isEmpty() ? View.VISIBLE : View.GONE);
+
+        // 按模式拆成四组，只有非空组才插入标题，保证 A 模式组永远在最顶端
+        List<AppRow> rows = new ArrayList<>();
+        int apps = addGroup(rows, hits, 0, R.string.group_a, R.string.group_a_hint);
+        apps += addGroup(rows, hits, 1, R.string.group_b, R.string.group_b_hint);
+        apps += addGroup(rows, hits, 2, R.string.group_other, R.string.group_other_hint);
+        apps += addGroup(rows, hits, 3, R.string.group_locked, R.string.group_locked_hint);
+
+        adapter.submitList(rows);
+        tvEmpty.setVisibility(apps == 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private int addGroup(List<AppRow> rows, List<AppEntry> hits,
+                         int rank, int title, int hint) {
+        List<AppEntry> group = new ArrayList<>();
+        for (AppEntry e : hits) {
+            if (groupRank(e) == rank) group.add(e);
+        }
+        if (group.isEmpty()) return 0;
+        rows.add(AppRow.header(title, hint, group.size()));
+        for (AppEntry e : group) {
+            rows.add(AppRow.app(e));
+        }
+        return group.size();
     }
 
     private void updateSummary() {
-        int n = 0;
+        int a = 0;
+        int b = 0;
         for (String pkg : selected) {
-            if (!LOCKED.contains(pkg)) n++;
+            if (LOCKED.contains(pkg)) continue;
+            if (modeB.contains(pkg)) {
+                b++;
+            } else {
+                a++;
+            }
         }
-        if (n == 0) {
+        if (a + b == 0) {
             tvSummary.setText(R.string.summary_none);
         } else {
-            tvSummary.setText(getString(R.string.summary_count, n));
+            tvSummary.setText(getString(R.string.summary_count, a + b, a, b));
         }
     }
 
