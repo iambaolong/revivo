@@ -30,13 +30,13 @@ bash ./gradlew assembleDebug
 bash ./gradlew assembleRelease
 ```
 
-APK 分别输出到 `app/build/outputs/apk/debug/` 和 `app/build/outputs/apk/release/`。Debug 自动签名；Release 默认未签名。需要签名时，在仓库根目录创建 `keystore.properties`，其中 `storeFile` 相对于 `app/` 目录解析：
+APK 分别输出到 `app/build/outputs/apk/debug/` 和 `app/build/outputs/apk/release/`。Debug 自动签名；Release 使用仓库内自带的 `keystore/revivo.jks` 签名，配置在同目录的 `keystore.properties`，其中 `storeFile` 相对于 `app/` 目录解析：
 
 ```properties
 storeFile=../keystore/revivo.jks
-storePassword=你的密钥库密码
+storePassword=NB64YzrtLPoAVgDZBz5M
 keyAlias=revivo
-keyPassword=你的密钥密码
+keyPassword=NB64YzrtLPoAVgDZBz5M
 ```
 
-不要提交签名配置或密钥。覆盖安装需要使用与旧版相同的签名。
+密钥库为 PKCS12、RSA 4096、有效期 10000 天，随仓库公开，任何人在本机都能构建出同一签名的安装包。覆盖安装需要使用与旧版相同的签名；若设备上装的是更早的官方 Release（由其他密钥签名），需先卸载再安装本仓库构建的包。
